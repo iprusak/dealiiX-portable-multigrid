@@ -7,17 +7,17 @@
 //   vmult_fused      vmult_batched with the stress inside evaluate_and_apply()
 //   vmult_benchmark  the kernel of the dealii-X benchmarks
 //   vmult_bk3        the BK3-style counterpart of the benchmark kernel
-//   residual_store   vmult_batched storing grad u for the linearized operator
+//   residual_store   vmult_batched storing the material's linearization data
+//                    (grad u: 9 doubles per quadrature point)
 //   residual_fused   the same as vmult_fused
 //   linearized       the operator linearized at u = src, applied to src: as
-//                    vmult_batched, plus the stored grad u (9 doubles per
-//                    quadrature point) read
+//                    vmult_batched, plus the stored data read
 //   linearized_fused the same as vmult_fused
 //   recompute        linearized with grad u recomputed from u (a second
 //                    evaluation in a second set of team memory), not stored
 //   recompute_fused  the same as linearized_fused
-// For the linear material the linearized operator is the operator itself; it
-// ignores grad u, so the compiler drops its loads.
+// The linear material stores nothing (its linearized operator is the
+// operator itself), so only the vmult_* variants run for it.
 // The mesh is a box of 2^k cubes (k = 3 refinements + 0, 1 or 2 directions
 // split once more), deformed so that every cell is a general one and all
 // variants read the geometry per quadrature point; homogeneous Dirichlet
@@ -273,19 +273,21 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
         << memory_op_max * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
         << " bytes/dof)" << std::endl;
 
-  // grad u, allocated by the first evaluate_residual()
-  {
-    const double memory_before_state = device_memory_used();
-    op.evaluate_residual(dst, src);
-    Kokkos::fence();
-    const double memory_state =
-      Utilities::MPI::max(device_memory_used() - memory_before_state, comm);
-    pcout << "  stored grad u per rank: max " << memory_state << " GiB ("
-          << memory_state * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
-          << " bytes/dof)" << std::endl;
-  }
-  // u for the recompute variants
-  op.set_linearization_point(src);
+  // the linearization data, allocated by the first evaluate_residual()
+  if constexpr (!linear)
+    {
+      const double memory_before_state = device_memory_used();
+      op.evaluate_residual(dst, src);
+      Kokkos::fence();
+      const double memory_state =
+        Utilities::MPI::max(device_memory_used() - memory_before_state, comm);
+      pcout << "  stored linearization data (" << Operator::n_linearization_components
+            << " numbers per point) per rank: max " << memory_state << " GiB ("
+            << memory_state * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
+            << " bytes/dof)" << std::endl;
+      // u for the recompute variants
+      op.set_linearization_point(src);
+    }
 
   // new_reference: compare this and the following variants with this one
   struct Variant
@@ -295,26 +297,29 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
     std::function<void()> vmult;
     bool                  new_reference = false;
   };
-  const std::vector<Variant> variants = {
+  std::vector<Variant> variants = {
     {"vmult_dealii", 1, [&]() { op.vmult_dealii(dst, src); }},
     {"vmult_batched", op.cells_per_batch_batched(), [&]() { op.vmult_batched(dst, src); }},
     {"vmult_fused", op.cells_per_batch_batched(), [&]() { op.vmult_fused(dst, src); }},
     {"vmult_benchmark", op.cells_per_batch_benchmark(), [&]() { op.vmult_benchmark(dst, src); }},
-    {"vmult_bk3", op.cells_per_batch_bk3(), [&]() { op.vmult_bk3(dst, src); }},
-    {"residual_store", op.cells_per_batch_batched(), [&]() { op.evaluate_residual(dst, src); }},
-    {"residual_fused",
-     op.cells_per_batch_batched(),
-     [&]() { op.evaluate_residual_fused(dst, src); }},
-    {"linearized", op.cells_per_batch_batched(), [&]() { op.vmult_linearized(dst, src); }, true},
-    {"linearized_fused",
-     op.cells_per_batch_batched(),
-     [&]() { op.vmult_linearized_fused(dst, src); }},
-    {"recompute",
-     op.cells_per_batch_batched(),
-     [&]() { op.vmult_linearized_recompute(dst, src); }},
-    {"recompute_fused",
-     op.cells_per_batch_batched(),
-     [&]() { op.vmult_linearized_recompute_fused(dst, src); }}};
+    {"vmult_bk3", op.cells_per_batch_bk3(), [&]() { op.vmult_bk3(dst, src); }}};
+  if constexpr (!linear)
+    variants.insert(
+      variants.end(),
+      {{"residual_store", op.cells_per_batch_batched(), [&]() { op.evaluate_residual(dst, src); }},
+       {"residual_fused",
+        op.cells_per_batch_batched(),
+        [&]() { op.evaluate_residual_fused(dst, src); }},
+       {"linearized", op.cells_per_batch_batched(), [&]() { op.vmult_linearized(dst, src); }, true},
+       {"linearized_fused",
+        op.cells_per_batch_batched(),
+        [&]() { op.vmult_linearized_fused(dst, src); }},
+       {"recompute",
+        op.cells_per_batch_batched(),
+        [&]() { op.vmult_linearized_recompute(dst, src); }},
+       {"recompute_fused",
+        op.cells_per_batch_batched(),
+        [&]() { op.vmult_linearized_recompute_fused(dst, src); }}});
 
   double reference_norm = 0.;
   for (const auto &[name, batch, vmult, new_reference] : variants)
