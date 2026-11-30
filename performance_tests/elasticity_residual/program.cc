@@ -37,7 +37,10 @@
 // Every line prints the number of non-finite entries of dst (should be 0).
 //
 //   ./program degree [n_dofs (default 1e7)] [n_repetitions (default 20)]
-//             [cells_per_batch (default 0)] [material svk|linear|ogden (default svk)]
+//             [cells_per_batch (default 0)] [material (default svk)]
+//   material: linear, svk, ogden (stores grad u) or ogden2 .. ogden5, the
+//   further levels of Portable::OgdenLinearization (eigenvectors, stretches,
+//   stress_coefficients, folded)
 //
 // Only the materials and degrees of the CMake variables
 // ELASTICITY_RESIDUAL_MATERIALS and ELASTICITY_RESIDUAL_DEGREES are compiled
@@ -152,11 +155,29 @@ struct SmoothDisplacement : public Function<dim>
 
 
 
+// OgdenMaterial at any OgdenLinearization
+template <typename Material>
+struct OgdenLevel
+{
+  static constexpr int value = 0;
+};
+
+template <Portable::EigenSolver eigen_solver, Portable::OgdenLinearization linearization>
+struct OgdenLevel<Portable::OgdenMaterial<3, Number, eigen_solver, linearization>>
+{
+  static constexpr int value = static_cast<int>(linearization) + 1;
+};
+
+template <Portable::OgdenLinearization linearization>
+using Ogden = Portable::OgdenMaterial<3, Number, Portable::EigenSolver::closed_form, linearization>;
+
+
+
 template <typename Material>
 Material
 make_material()
 {
-  if constexpr (std::is_same_v<Material, Portable::OgdenMaterial<3, Number>>)
+  if constexpr (OgdenLevel<Material>::value > 0)
     {
       return Material{6.24, 16.714, 935., 4.456, 2.1e4};
     }
@@ -176,9 +197,13 @@ material_name()
     {
       return "linear";
     }
-  else if constexpr (std::is_same_v<Material, Portable::OgdenMaterial<3, Number>>)
+  else if constexpr (OgdenLevel<Material>::value == 1)
     {
       return "ogden";
+    }
+  else if constexpr (OgdenLevel<Material>::value > 1)
+    {
+      return "ogden" + std::to_string(OgdenLevel<Material>::value);
     }
   else
     {
@@ -194,7 +219,7 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
 {
   constexpr int  dim    = 3;
   constexpr bool linear = std::is_same_v<Material, Portable::LinearElasticMaterial<dim, Number>>;
-  constexpr bool ogden  = std::is_same_v<Material, Portable::OgdenMaterial<dim, Number>>;
+  constexpr bool ogden  = OgdenLevel<Material>::value > 0;
   using Operator        = Portable::ElasticityOperator<dim, degree, Number, Material, degree + 1>;
 
   const MPI_Comm     comm = MPI_COMM_WORLD;
@@ -424,7 +449,7 @@ main(int argc, char *argv[])
     {
       std::cerr << "usage: " << argv[0]
                 << " degree [n_dofs (default 1e7)] [n_repetitions (default 20)]"
-                << " [cells_per_batch (default 0)] [material svk|linear|ogden (default svk)]"
+                << " [cells_per_batch (default 0)] [material linear|svk|ogden|ogden2..5 (default svk)]"
                 << std::endl;
       return 1;
     }
@@ -434,9 +459,11 @@ main(int argc, char *argv[])
   const int          n_repetitions   = (argc > 3) ? std::atoi(argv[3]) : 20;
   const unsigned int cells_per_batch = (argc > 4) ? std::atoi(argv[4]) : 0;
   const std::string  material        = (argc > 5) ? argv[5] : "svk";
-  if (material != "linear" && material != "svk" && material != "ogden")
+  const std::vector<std::string> materials = {
+    "linear", "svk", "ogden", "ogden2", "ogden3", "ogden4", "ogden5"};
+  if (std::find(materials.begin(), materials.end(), material) == materials.end())
     {
-      std::cerr << "material must be linear, svk or ogden" << std::endl;
+      std::cerr << "material must be linear, svk, ogden or ogden2 .. ogden5" << std::endl;
       return 1;
     }
 
@@ -460,6 +487,34 @@ main(int argc, char *argv[])
                                                           n_dofs,
                                                           n_repetitions,
                                                           cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_OGDEN2
+  if (material == "ogden2")
+    return run_degree<Ogden<Portable::OgdenLinearization::eigenvectors>>(degree,
+                                                                         n_dofs,
+                                                                         n_repetitions,
+                                                                         cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_OGDEN3
+  if (material == "ogden3")
+    return run_degree<Ogden<Portable::OgdenLinearization::stretches>>(degree,
+                                                                      n_dofs,
+                                                                      n_repetitions,
+                                                                      cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_OGDEN4
+  if (material == "ogden4")
+    return run_degree<Ogden<Portable::OgdenLinearization::stress_coefficients>>(degree,
+                                                                                n_dofs,
+                                                                                n_repetitions,
+                                                                                cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_OGDEN5
+  if (material == "ogden5")
+    return run_degree<Ogden<Portable::OgdenLinearization::folded>>(degree,
+                                                                   n_dofs,
+                                                                   n_repetitions,
+                                                                   cells_per_batch);
 #endif
   std::cerr << "material " << material << " not compiled (ELASTICITY_RESIDUAL_MATERIALS)"
             << std::endl;
