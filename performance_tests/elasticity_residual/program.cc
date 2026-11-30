@@ -36,11 +36,14 @@
 // Every line prints the number of non-finite entries of dst (should be 0).
 //
 //   ./program degree [n_dofs (default 1e7)] [n_repetitions (default 20)]
-//             [cells_per_batch (default 0)] [material (default svk)]
+//             [cells_per_batch (default 0)] [material (default svk)] [mesh.msh]
 //   material: linear, svk, ogden (stores grad u) or ogden2 .. ogden5, the
 //   further levels of Portable::OgdenLinearization (eigenvectors, stretches,
 //   stress_coefficients, folded), or svk0, ogden0: nothing stored, grad u
 //   recomputed (Portable::RecomputedLinearization)
+//   mesh.msh: a Gmsh hex mesh in place of the box, not refined (n_dofs
+//   ignored), u = 0 on the faces at x_min only (the walls of an alveolar
+//   geometry stay free); the field of ogden vanishes on the bounding box
 //
 // Only the materials and degrees of the CMake variables
 // ELASTICITY_RESIDUAL_MATERIALS and ELASTICITY_RESIDUAL_DEGREES are compiled
@@ -62,6 +65,7 @@
 #include <deal.II/fe/mapping_q1.h>
 
 #include <deal.II/grid/grid_generator.h>
+#include <deal.II/grid/grid_in.h>
 #include <deal.II/grid/grid_tools.h>
 
 #include <deal.II/lac/affine_constraints.h>
@@ -78,6 +82,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -131,26 +136,28 @@ device_memory_used()
 
 
 
-// u_c = 0.05 sin(2 x_(c+1) + x_(c+2)) prod_d sin^4(pi x_d / L_d): the bubble
-// keeps the jump to the zero boundary values small, |grad u| < 0.2, J > 0
+// u_c = 0.05 sin(2 x_(c+1) + x_(c+2)) prod_d sin^4(pi x_d / L_d), x relative
+// to the lower corner of the box: the bubble keeps the jump to the zero
+// boundary values small, |grad u| < 0.2, J > 0
 template <int dim>
 struct SmoothDisplacement : public Function<dim>
 {
-  SmoothDisplacement(const Point<dim> &extent)
+  SmoothDisplacement(const BoundingBox<dim> &box)
     : Function<dim>(dim)
-    , extent(extent)
+    , box(box)
   {}
 
   double
-  value(const Point<dim> &p, const unsigned int c) const override
+  value(const Point<dim> &p_global, const unsigned int c) const override
   {
-    double bubble = 1.;
+    const Point<dim> p(p_global - box.get_boundary_points().first);
+    double           bubble = 1.;
     for (unsigned int d = 0; d < dim; ++d)
-      bubble *= Utilities::fixed_power<4>(std::sin(numbers::PI * p[d] / extent[d]));
+      bubble *= Utilities::fixed_power<4>(std::sin(numbers::PI * p[d] / box.side_length(d)));
     return 0.05 * bubble * std::sin(2. * p[(c + 1) % dim] + p[(c + 2) % dim]);
   }
 
-  const Point<dim> extent;
+  const BoundingBox<dim> box;
 };
 
 
@@ -244,7 +251,10 @@ material_name()
 
 template <int degree, typename Material>
 int
-run(const double target_n_dofs, const int n_repetitions, const unsigned int cells_per_batch)
+run(const double       target_n_dofs,
+    const int          n_repetitions,
+    const unsigned int cells_per_batch,
+    const std::string &mesh_file)
 {
   constexpr int  dim    = 3;
   constexpr bool linear = std::is_same_v<Material, Portable::LinearElasticMaterial<dim, Number>>;
@@ -265,19 +275,41 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
   Timer setup_timer;
 
   parallel::distributed::Triangulation<dim> tria(comm);
-  GridGenerator::subdivided_hyper_rectangle(
-    tria, repetitions, Point<dim>(), Point<dim>(repetitions[0], repetitions[1], repetitions[2]));
-  tria.refine_global(n_refinements);
-  GridTools::transform(
-    [](const Point<dim> &p)
+  BoundingBox<dim>                          box(
+    {Point<dim>(), Point<dim>(repetitions[0], repetitions[1], repetitions[2])});
+  if (mesh_file.empty())
     {
-      Point<dim> result = p;
-      result[0] += 0.05 * std::sin(2. * p[1]) * p[2];
-      result[1] += 0.05 * std::sin(3. * p[2]) * p[0];
-      result[2] += 0.05 * std::sin(2. * p[0]) * p[1];
-      return result;
-    },
-    tria);
+      GridGenerator::subdivided_hyper_rectangle(tria,
+                                                repetitions,
+                                                box.get_boundary_points().first,
+                                                box.get_boundary_points().second);
+      tria.refine_global(n_refinements);
+      GridTools::transform(
+        [](const Point<dim> &p)
+        {
+          Point<dim> result = p;
+          result[0] += 0.05 * std::sin(2. * p[1]) * p[2];
+          result[1] += 0.05 * std::sin(3. * p[2]) * p[0];
+          result[2] += 0.05 * std::sin(2. * p[0]) * p[1];
+          return result;
+        },
+        tria);
+    }
+  else
+    {
+      GridIn<dim>   grid_in(tria);
+      std::ifstream in(mesh_file);
+      AssertThrow(in, ExcMessage("cannot open " + mesh_file));
+      grid_in.read_msh(in);
+      box = GridTools::compute_bounding_box(tria);
+      // 0: the faces at x_min, 1: all other boundary faces
+      const double tolerance = 1e-8 * box.side_length(0);
+      for (const auto &cell : tria.active_cell_iterators())
+        for (const auto &face : cell->face_iterators())
+          if (face->at_boundary())
+            face->set_boundary_id(
+              std::abs(face->center()[0] - box.get_boundary_points().first[0]) < tolerance ? 0 : 1);
+    }
 
   const FESystem<dim> fe(FE_Q<dim>{degree}, dim);
   DoFHandler<dim>     dof_handler(tria);
@@ -300,11 +332,7 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
   {
     LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> host(src.get_partitioner());
     if (ogden)
-      VectorTools::interpolate(MappingQ1<dim>(),
-                               dof_handler,
-                               SmoothDisplacement<dim>(
-                                 Point<dim>(repetitions[0], repetitions[1], repetitions[2])),
-                               host);
+      VectorTools::interpolate(MappingQ1<dim>(), dof_handler, SmoothDisplacement<dim>(box), host);
     else
       for (unsigned int i = 0; i < host.locally_owned_size(); ++i)
         host.local_element(i) = std::sin(0.001 * (host.get_partitioner()->local_to_global(i)));
@@ -320,11 +348,15 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
   const double memory_max    = Utilities::MPI::max(memory_after, comm);
 
   const types::global_dof_index n_dofs = dof_handler.n_dofs();
+  const std::string mesh_description =
+    mesh_file.empty() ? std::to_string(repetitions[0]) + "x" + std::to_string(repetitions[1]) + "x" +
+                          std::to_string(repetitions[2]) + ", " + std::to_string(n_refinements) +
+                          " refinements" :
+                        mesh_file;
   pcout << material_name<Material>() << " degree=" << degree << " n_q_points_1d=" << degree + 1
         << " ranks=" << Utilities::MPI::n_mpi_processes(comm)
-        << " cells=" << tria.n_global_active_cells() << " (" << repetitions[0] << "x"
-        << repetitions[1] << "x" << repetitions[2] << ", " << n_refinements
-        << " refinements) dofs=" << n_dofs << std::endl
+        << " cells=" << tria.n_global_active_cells() << " (" << mesh_description
+        << ") dofs=" << n_dofs << std::endl
         << "  setup " << std::setprecision(3) << setup_time << " s, device memory per rank: max "
         << memory_max << " GiB, of which operator + vectors " << memory_op_max << " GiB ("
         << memory_op_max * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
@@ -432,30 +464,32 @@ int
 run_degree(const int          degree,
            const double       n_dofs,
            const int          n_repetitions,
-           const unsigned int cells_per_batch)
+           const unsigned int cells_per_batch,
+           const std::string &mesh_file)
 {
   switch (degree)
     {
 #if ELASTICITY_RESIDUAL_DEGREE_1
       case 1:
-        return run<1, Material>(n_dofs, n_repetitions, cells_per_batch);
+        return run<1, Material>(n_dofs, n_repetitions, cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_DEGREE_2
       case 2:
-        return run<2, Material>(n_dofs, n_repetitions, cells_per_batch);
+        return run<2, Material>(n_dofs, n_repetitions, cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_DEGREE_3
       case 3:
-        return run<3, Material>(n_dofs, n_repetitions, cells_per_batch);
+        return run<3, Material>(n_dofs, n_repetitions, cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_DEGREE_4
       case 4:
-        return run<4, Material>(n_dofs, n_repetitions, cells_per_batch);
+        return run<4, Material>(n_dofs, n_repetitions, cells_per_batch, mesh_file);
 #endif
       default:
         (void)n_dofs;
         (void)n_repetitions;
         (void)cells_per_batch;
+        (void)mesh_file;
         std::cerr << "degree " << degree
                   << " not compiled (ELASTICITY_RESIDUAL_DEGREES, degrees 1 to 4)" << std::endl;
         return 1;
@@ -474,6 +508,7 @@ main(int argc, char *argv[])
       std::cerr << "usage: " << argv[0]
                 << " degree [n_dofs (default 1e7)] [n_repetitions (default 20)]"
                 << " [cells_per_batch (default 0)] [material linear|svk|svk0|ogden|ogden0|ogden2..5 (default svk)]"
+                << " [mesh.msh]"
                 << std::endl;
       return 1;
     }
@@ -483,6 +518,7 @@ main(int argc, char *argv[])
   const int          n_repetitions   = (argc > 3) ? std::atoi(argv[3]) : 20;
   const unsigned int cells_per_batch = (argc > 4) ? std::atoi(argv[4]) : 0;
   const std::string  material        = (argc > 5) ? argv[5] : "svk";
+  const std::string  mesh_file       = (argc > 6) ? argv[6] : "";
   const std::vector<std::string> materials = {
     "linear", "svk", "svk0", "ogden", "ogden0", "ogden2", "ogden3", "ogden4", "ogden5"};
   if (std::find(materials.begin(), materials.end(), material) == materials.end())
@@ -497,61 +533,61 @@ main(int argc, char *argv[])
     return run_degree<Portable::LinearElasticMaterial<3, Number>>(degree,
                                                                   n_dofs,
                                                                   n_repetitions,
-                                                                  cells_per_batch);
+                                                                  cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_SVK
   if (material == "svk")
     return run_degree<Portable::SaintVenantKirchhoffMaterial<3, Number>>(degree,
                                                                          n_dofs,
                                                                          n_repetitions,
-                                                                         cells_per_batch);
+                                                                         cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN
   if (material == "ogden")
     return run_degree<Portable::OgdenMaterial<3, Number>>(degree,
                                                           n_dofs,
                                                           n_repetitions,
-                                                          cells_per_batch);
+                                                          cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_SVK0
   if (material == "svk0")
     return run_degree<Recomputed<Portable::SaintVenantKirchhoffMaterial<3, Number>>>(
-      degree, n_dofs, n_repetitions, cells_per_batch);
+      degree, n_dofs, n_repetitions, cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN0
   if (material == "ogden0")
     return run_degree<Recomputed<Portable::OgdenMaterial<3, Number>>>(degree,
                                                                       n_dofs,
                                                                       n_repetitions,
-                                                                      cells_per_batch);
+                                                                      cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN2
   if (material == "ogden2")
     return run_degree<Ogden<Portable::OgdenLinearization::eigenvectors>>(degree,
                                                                          n_dofs,
                                                                          n_repetitions,
-                                                                         cells_per_batch);
+                                                                         cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN3
   if (material == "ogden3")
     return run_degree<Ogden<Portable::OgdenLinearization::stretches>>(degree,
                                                                       n_dofs,
                                                                       n_repetitions,
-                                                                      cells_per_batch);
+                                                                      cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN4
   if (material == "ogden4")
     return run_degree<Ogden<Portable::OgdenLinearization::stress_coefficients>>(degree,
                                                                                 n_dofs,
                                                                                 n_repetitions,
-                                                                                cells_per_batch);
+                                                                                cells_per_batch, mesh_file);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN5
   if (material == "ogden5")
     return run_degree<Ogden<Portable::OgdenLinearization::folded>>(degree,
                                                                    n_dofs,
                                                                    n_repetitions,
-                                                                   cells_per_batch);
+                                                                   cells_per_batch, mesh_file);
 #endif
   std::cerr << "material " << material << " not compiled (ELASTICITY_RESIDUAL_MATERIALS)"
             << std::endl;
