@@ -14,11 +14,10 @@
 //                            (grad u: 9 doubles per quadrature point)
 //   residual_linearize_fused the same as vmult_fused
 //   linearized       the operator linearized at u = src, applied to src: as
-//                    vmult_batched, plus the stored data read
+//                    vmult_batched, plus the stored data read (svk0, ogden0:
+//                    grad u recomputed from u, a second evaluation in a second
+//                    set of team memory, nothing stored)
 //   linearized_fused the same as vmult_fused
-//   recompute        linearized with grad u recomputed from u (a second
-//                    evaluation in a second set of team memory), not stored
-//   recompute_fused  the same as linearized_fused
 // The linear material stores nothing (its linearized operator is the
 // operator itself), so only the vmult_* variants run for it.
 // The mesh is a box of 2^k cubes (k = 3 refinements + 0, 1 or 2 directions
@@ -40,7 +39,8 @@
 //             [cells_per_batch (default 0)] [material (default svk)]
 //   material: linear, svk, ogden (stores grad u) or ogden2 .. ogden5, the
 //   further levels of Portable::OgdenLinearization (eigenvectors, stretches,
-//   stress_coefficients, folded)
+//   stress_coefficients, folded), or svk0, ogden0: nothing stored, grad u
+//   recomputed (Portable::RecomputedLinearization)
 //
 // Only the materials and degrees of the CMake variables
 // ELASTICITY_RESIDUAL_MATERIALS and ELASTICITY_RESIDUAL_DEGREES are compiled
@@ -155,6 +155,22 @@ struct SmoothDisplacement : public Function<dim>
 
 
 
+// the material without RecomputedLinearization
+template <typename Material, typename = void>
+struct Base
+{
+  using type = Material;
+};
+
+template <typename Material>
+struct Base<Material, std::void_t<typename Material::BaseMaterial>>
+{
+  using type = typename Material::BaseMaterial;
+};
+
+template <typename Material>
+constexpr bool recomputed = !std::is_same_v<typename Base<Material>::type, Material>;
+
 // OgdenMaterial at any OgdenLinearization
 template <typename Material>
 struct OgdenLevel
@@ -174,10 +190,19 @@ using Ogden = Portable::OgdenMaterial<3, Number, Portable::EigenSolver::closed_f
 
 
 template <typename Material>
+using Recomputed = Portable::RecomputedLinearization<3, Number, Material>;
+
+
+
+template <typename Material>
 Material
 make_material()
 {
-  if constexpr (OgdenLevel<Material>::value > 0)
+  if constexpr (recomputed<Material>)
+    {
+      return Material(make_material<typename Base<Material>::type>());
+    }
+  else if constexpr (OgdenLevel<Material>::value > 0)
     {
       return Material{6.24, 16.714, 935., 4.456, 2.1e4};
     }
@@ -193,7 +218,11 @@ template <typename Material>
 std::string
 material_name()
 {
-  if constexpr (std::is_same_v<Material, Portable::LinearElasticMaterial<3, Number>>)
+  if constexpr (recomputed<Material>)
+    {
+      return material_name<typename Base<Material>::type>() + "0";
+    }
+  else if constexpr (std::is_same_v<Material, Portable::LinearElasticMaterial<3, Number>>)
     {
       return "linear";
     }
@@ -219,7 +248,7 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
 {
   constexpr int  dim    = 3;
   constexpr bool linear = std::is_same_v<Material, Portable::LinearElasticMaterial<dim, Number>>;
-  constexpr bool ogden  = OgdenLevel<Material>::value > 0;
+  constexpr bool ogden  = OgdenLevel<typename Base<Material>::type>::value > 0;
   using Operator        = Portable::ElasticityOperator<dim, degree, Number, Material, degree + 1>;
 
   const MPI_Comm     comm = MPI_COMM_WORLD;
@@ -313,8 +342,6 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
             << " numbers per point) per rank: max " << memory_state << " GiB ("
             << memory_state * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
             << " bytes/dof)" << std::endl;
-      // u for the recompute variants
-      op.set_linearization_point(src);
     }
 
   // new_reference: compare this and the following variants with this one
@@ -340,16 +367,13 @@ run(const double target_n_dofs, const int n_repetitions, const unsigned int cell
        {"residual_linearize_fused",
         op.cells_per_batch_batched(),
         [&]() { op.evaluate_residual_and_linearize_fused(dst, src); }},
-       {"linearized", op.cells_per_batch_batched(), [&]() { op.vmult_linearized(dst, src); }, true},
+       {"linearized",
+        op.cells_per_batch_batched(),
+        [&]() { op.vmult_linearized(dst, src, src); },
+        true},
        {"linearized_fused",
         op.cells_per_batch_batched(),
-        [&]() { op.vmult_linearized_fused(dst, src); }},
-       {"recompute",
-        op.cells_per_batch_batched(),
-        [&]() { op.vmult_linearized_recompute(dst, src); }},
-       {"recompute_fused",
-        op.cells_per_batch_batched(),
-        [&]() { op.vmult_linearized_recompute_fused(dst, src); }}});
+        [&]() { op.vmult_linearized_fused(dst, src, src); }}});
 
   double reference_norm = 0.;
   for (const auto &[name, batch, vmult, new_reference] : variants)
@@ -449,7 +473,7 @@ main(int argc, char *argv[])
     {
       std::cerr << "usage: " << argv[0]
                 << " degree [n_dofs (default 1e7)] [n_repetitions (default 20)]"
-                << " [cells_per_batch (default 0)] [material linear|svk|ogden|ogden2..5 (default svk)]"
+                << " [cells_per_batch (default 0)] [material linear|svk|svk0|ogden|ogden0|ogden2..5 (default svk)]"
                 << std::endl;
       return 1;
     }
@@ -460,10 +484,11 @@ main(int argc, char *argv[])
   const unsigned int cells_per_batch = (argc > 4) ? std::atoi(argv[4]) : 0;
   const std::string  material        = (argc > 5) ? argv[5] : "svk";
   const std::vector<std::string> materials = {
-    "linear", "svk", "ogden", "ogden2", "ogden3", "ogden4", "ogden5"};
+    "linear", "svk", "svk0", "ogden", "ogden0", "ogden2", "ogden3", "ogden4", "ogden5"};
   if (std::find(materials.begin(), materials.end(), material) == materials.end())
     {
-      std::cerr << "material must be linear, svk, ogden or ogden2 .. ogden5" << std::endl;
+      std::cerr << "material must be linear, svk, svk0, ogden, ogden0 or ogden2 .. ogden5"
+                << std::endl;
       return 1;
     }
 
@@ -487,6 +512,18 @@ main(int argc, char *argv[])
                                                           n_dofs,
                                                           n_repetitions,
                                                           cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_SVK0
+  if (material == "svk0")
+    return run_degree<Recomputed<Portable::SaintVenantKirchhoffMaterial<3, Number>>>(
+      degree, n_dofs, n_repetitions, cells_per_batch);
+#endif
+#if ELASTICITY_RESIDUAL_OGDEN0
+  if (material == "ogden0")
+    return run_degree<Recomputed<Portable::OgdenMaterial<3, Number>>>(degree,
+                                                                      n_dofs,
+                                                                      n_repetitions,
+                                                                      cells_per_batch);
 #endif
 #if ELASTICITY_RESIDUAL_OGDEN2
   if (material == "ogden2")

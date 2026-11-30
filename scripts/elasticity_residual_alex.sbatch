@@ -12,7 +12,7 @@
 # a run fails (out of memory) or times out. One size per program run; the GPU
 # memory is sampled every 0.5 s and its peak printed per run.
 #
-#   MATERIALS="linear svk ogden ogden2 ogden3 ogden4 ogden5"  as compiled
+#   MATERIALS="linear svk svk0 ogden ogden0 ogden2 ogden3 ogden4 ogden5"  as compiled
 #                      (ELASTICITY_RESIDUAL_MATERIALS)
 #   DEGREES="2"        degrees to run, as compiled (ELASTICITY_RESIDUAL_DEGREES)
 #   START_DOFS=1e6     lower end of the ladder
@@ -22,7 +22,7 @@
 #   BUILD=$HOME/codes/dealiiX-portable-multigrid/build-a100
 
 BUILD=${BUILD:-$HOME/codes/dealiiX-portable-multigrid/build-a100}
-MATERIALS=${MATERIALS:-"linear svk ogden ogden2 ogden3 ogden4 ogden5"}
+MATERIALS=${MATERIALS:-"linear svk svk0 ogden ogden0 ogden2 ogden3 ogden4 ogden5"}
 DEGREES=${DEGREES:-2}
 START_DOFS=${START_DOFS:-1e6}
 MAX_DOFS=${MAX_DOFS:-4e8}

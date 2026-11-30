@@ -2,11 +2,11 @@
 #   -DELASTICITY_RESIDUAL_MATERIALS=svk -DELASTICITY_RESIDUAL_DEGREES="2;3"
 # (every combination is a set of nvcc kernels of its own)
 set(ELASTICITY_RESIDUAL_MATERIALS "svk;linear;ogden" CACHE STRING
-  "materials to compile: svk, linear, ogden, ogden2 .. ogden5 (the stored levels of OgdenLinearization)")
+  "materials to compile: svk, linear, ogden, ogden2 .. ogden5 (the stored levels of OgdenLinearization), svk0, ogden0 (nothing stored)")
 set(ELASTICITY_RESIDUAL_DEGREES "1;2;3;4" CACHE STRING "degrees to compile: 1 to 4")
 
 function(elasticity_residual_instantiations _target)
-  foreach(_material svk linear ogden ogden2 ogden3 ogden4 ogden5)
+  foreach(_material svk linear ogden ogden2 ogden3 ogden4 ogden5 svk0 ogden0)
     string(TOUPPER ${_material} _upper)
     if(_material IN_LIST ELASTICITY_RESIDUAL_MATERIALS)
       target_compile_definitions(${_target} PRIVATE ELASTICITY_RESIDUAL_${_upper}=1)
