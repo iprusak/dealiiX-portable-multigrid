@@ -23,7 +23,8 @@
 #   DEGREES="1 2 3 4"   degrees to run, one after the other
 #   MATERIALS="linear svk svk0 ogden ogden0 ogden2 ogden3 ogden4 ogden5"
 #                       as compiled (ELASTICITY_RESIDUAL_MATERIALS)
-#   MESHES="$HOME/meshes/alveolar_hex_small.msh $HOME/meshes/alveolar_hex.msh"
+#   MESHES="alveolar_hex_small.msh alveolar_hex.msh" in
+#                       performance_tests/elasticity_residual/meshes, or paths
 #   START_DOFS=4e6      lower end of the ladder (total DoFs)
 #   MAX_DOFS=4e9        upper end of the ladder (total DoFs)
 #   RUN_TIMEOUT=1800    seconds per program run (an OOM can hang the ranks)
@@ -35,13 +36,14 @@
 BUILD=${BUILD:-$HOME/codes/dealiiX-portable-multigrid/build-elasticity-levels}
 DEGREES=${DEGREES:-"1 2 3 4"}
 MATERIALS=${MATERIALS:-"linear svk svk0 ogden ogden0 ogden2 ogden3 ogden4 ogden5"}
-MESHES=${MESHES:-"$HOME/meshes/alveolar_hex_small.msh $HOME/meshes/alveolar_hex.msh"}
 START_DOFS=${START_DOFS:-4e6}
 MAX_DOFS=${MAX_DOFS:-4e9}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1800}
 REPS=${REPS:-20}
 
 cd "$(dirname "$BUILD")"
+MESH_DIR=$PWD/performance_tests/elasticity_residual/meshes
+MESHES=${MESHES:-"$MESH_DIR/alveolar_hex_small.msh $MESH_DIR/alveolar_hex.msh"}
 source scripts/jupiter/env.sh "${DEAL_II_DIR:-$WORK/dealii/dealii-master}"
 export UCX_NUM_PPN=4
 
