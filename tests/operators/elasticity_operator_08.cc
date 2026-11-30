@@ -1,5 +1,5 @@
 // Portable::ElasticityOperator with the Ogden material: the residual R(u) by
-// evaluate_residual() and evaluate_residual_fused() on the curved, sheared
+// evaluate_residual{,_fused}() and evaluate_residual_and_linearize{,_fused}() on the curved, sheared
 // mesh of deformed_mesh_util.h against the CPU FEValues reference. With
 // (alpha1, alpha2) = (2, -2) Ogden is Mooney-Rivlin, whose stress the
 // reference evaluates in closed form from the invariants of C (2D: plane
@@ -124,6 +124,10 @@ test()
         [&](VectorType &d, const VectorType &s) { op.evaluate_residual_fused(d, s); });
   check("evaluate_residual",
         [&](VectorType &d, const VectorType &s) { op.evaluate_residual(d, s); });
+  check("evaluate_residual_and_linearize_fused",
+        [&](VectorType &d, const VectorType &s) { op.evaluate_residual_and_linearize_fused(d, s); });
+  check("evaluate_residual_and_linearize",
+        [&](VectorType &d, const VectorType &s) { op.evaluate_residual_and_linearize(d, s); });
 }
 
 
