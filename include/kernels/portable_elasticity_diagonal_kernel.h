@@ -8,6 +8,8 @@
 
 #include <Kokkos_Core.hpp>
 
+#include <type_traits>
+
 #include "kernels/portable_local_elasticity_operator.h"
 #include "matrix_free_dealii/portable_batched_cell_loop.h"
 #include "matrix_free_dealii/portable_batched_tensor_product_kernels.h"
@@ -25,6 +27,70 @@ namespace Portable
   // "gradients") = (S.S, S'.S') of C^c[m][m], the pairs j < l with
   // (S.S', S.S) of C^c[j][l] + C^c[l][j], {j, l} = the directions other than
   // m (2d: a values integration with S.S' of C^c[0][1] + C^c[1][0]).
+
+  template <typename Material, typename = void>
+  struct HasFoldedLinearization : std::false_type
+  {};
+
+  template <typename Material>
+  struct HasFoldedLinearization<Material, std::void_t<typename Material::FoldedLinearizationData>>
+    : std::true_type
+  {};
+
+  // The data of a point for its dim^2 tangent evaluations, prepared once:
+  // the folded data if the material has it (OgdenMaterial), else the stored
+  // data or, at level 0, grad u.
+  template <int dim, typename Number, typename Material>
+  struct DiagonalLinearization
+  {
+    using Linearization = MaterialLinearization<dim, Number, Material>;
+
+    static constexpr bool folded        = HasFoldedLinearization<Material>::value;
+    static constexpr bool from_solution = Linearization::from_solution;
+
+    DEAL_II_HOST_DEVICE static auto
+    prepare(const Material                      &material,
+            const Tensor<2, dim, Number>        &grad_u,
+            const typename Linearization::Data &data)
+    {
+      if constexpr (folded && from_solution)
+        {
+          return material.folded_linearization_data(grad_u);
+        }
+      else if constexpr (folded)
+        {
+          return material.folded_linearization_data(data);
+        }
+      else if constexpr (from_solution)
+        {
+          return grad_u;
+        }
+      else
+        {
+          return data;
+        }
+    }
+
+    template <typename Prepared>
+    DEAL_II_HOST_DEVICE static Tensor<2, dim, Number>
+    linearized_stress(const Material &material, const Prepared &prepared, const Tensor<2, dim, Number> &G)
+    {
+      if constexpr (folded)
+        {
+          return Material::folded_linearized_stress(prepared, G);
+        }
+      else if constexpr (from_solution)
+        {
+          return material.linearized_stress(prepared, G);
+        }
+      else
+        {
+          return Linearization::linearized_stress(material, prepared, G);
+        }
+    }
+  };
+
+
 
   // S.S, S.S', S'.S' in team memory
   template <typename Number>
@@ -59,6 +125,7 @@ namespace Portable
 
     using Linearization = MaterialLinearization<dim, Number, Material>;
     using StoredData    = QuadraturePointData<Number, typename Linearization::Data>;
+    using PointLinearization = DiagonalLinearization<dim, Number, Material>;
 
     static constexpr bool from_solution = Linearization::from_solution;
 
@@ -122,7 +189,7 @@ namespace Portable
 
           const std::size_t point =
             static_cast<std::size_t>(precomputed.first_cell + cell_in_color) * n_q_points + q;
-          const typename Linearization::Data point_data = stored.get(point);
+          const auto prepared = PointLinearization::prepare(material, grad_u, stored.get(point));
 
           // C[c][j][l]
           Number C[dim][dim][dim];
@@ -133,15 +200,8 @@ namespace Portable
                 for (unsigned int d = 0; d < dim; ++d)
                   G[c][d] = inv_jac[j][d];
 
-                Tensor<2, dim, Number> dP;
-                if (from_solution)
-                  {
-                    dP = material.linearized_stress(grad_u, G);
-                  }
-                else
-                  {
-                    dP = Linearization::linearized_stress(material, point_data, G);
-                  }
+                const Tensor<2, dim, Number> dP =
+                  PointLinearization::linearized_stress(material, prepared, G);
 
                 for (unsigned int l = 0; l < dim; ++l)
                   {
