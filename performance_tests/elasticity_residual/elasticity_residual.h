@@ -29,6 +29,9 @@ using MaterialOgden3 = MaterialOgdenLevel<dealii::Portable::OgdenLinearization::
 using MaterialOgden4 = MaterialOgdenLevel<dealii::Portable::OgdenLinearization::stress_coefficients>;
 using MaterialOgden5 = MaterialOgdenLevel<dealii::Portable::OgdenLinearization::folded>;
 
+// ogden with the Jacobi eigensolver in place of the closed form
+using MaterialOgdenJacobi = dealii::Portable::OgdenMaterial<3, Number, dealii::Portable::EigenSolver::jacobi>;
+
 // mesh_file: a Gmsh mesh in place of the box, or empty
 template <int degree, typename Material>
 int
