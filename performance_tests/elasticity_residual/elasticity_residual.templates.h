@@ -40,6 +40,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -313,7 +314,8 @@ run(const double       target_n_dofs,
     std::string           name;
     unsigned int          batch;
     std::function<void()> vmult;
-    bool                  new_reference = false;
+    bool                  new_reference   = false;
+    int                   max_repetitions = std::numeric_limits<int>::max();
   };
   std::vector<Variant> variants = {
     {"vmult_dealii", 1, [&]() { op.vmult_dealii(dst, src); }},
@@ -336,17 +338,24 @@ run(const double       target_n_dofs,
         true},
        {"linearized_fused",
         op.cells_per_batch_batched(),
-        [&]() { op.vmult_linearized_fused(dst, src, src); }}});
+        [&]() { op.vmult_linearized_fused(dst, src, src); }},
+       // one tangent application per DoF of a cell: few repetitions
+       {"diagonal_dealii",
+        1,
+        [&]() { op.compute_linearized_diagonal_dealii(dst, src); },
+        true,
+        3},
+       {"diagonal", 0, [&]() { op.compute_linearized_diagonal(dst, src); }}});
 
   double reference_norm = 0.;
-  for (const auto &[name, batch, vmult, new_reference] : variants)
+  for (const auto &[name, batch, vmult, new_reference, max_repetitions] : variants)
     {
       for (int r = 0; r < 2; ++r)
         vmult();
       Kokkos::fence();
 
       std::vector<double> times;
-      for (int r = 0; r < n_repetitions; ++r)
+      for (int r = 0; r < std::min(n_repetitions, max_repetitions); ++r)
         {
           Kokkos::fence();
           MPI_Barrier(comm);
