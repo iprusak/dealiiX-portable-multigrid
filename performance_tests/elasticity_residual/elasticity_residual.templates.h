@@ -293,7 +293,7 @@ run(const double       target_n_dofs,
         << " cells=" << tria.n_global_active_cells() << " (" << mesh_description
         << ") dofs=" << n_dofs
 #ifdef PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
-        << " shape data in closure=" << PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
+        << " shape values in closure"
 #endif
         << std::endl
         << "  setup " << std::setprecision(3) << setup_time << " s, device memory per rank: max "

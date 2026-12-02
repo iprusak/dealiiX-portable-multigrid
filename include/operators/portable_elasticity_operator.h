@@ -402,26 +402,20 @@ namespace Portable
     // cells per batch of all batched variants
     unsigned int requested_batch_size;
 
-    // PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE = 1: the batched kernels read
-    // the 1d shape values from their closure, = 2: also the collocation
-    // gradients (kernels/portable_shape_data_in_closure.h); for measurements
+    // PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE: the batched kernels read the
+    // 1d shape values from their closure
+    // (kernels/portable_shape_data_in_closure.h); for measurements
 #ifdef PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
-    static constexpr int n_shape_values       = (fe_degree + 1) * n_q_points_1d;
-    static constexpr int n_co_shape_gradients = n_q_points_1d * n_q_points_1d;
+    static constexpr int n_shape_values = (fe_degree + 1) * n_q_points_1d;
 
-    std::array<number, n_shape_values>       shape_values_host{};
-    std::array<number, n_co_shape_gradients> co_shape_gradients_host{};
+    std::array<number, n_shape_values> shape_values_host{};
 
     template <typename LocalOperator>
     auto
     with_shape_data(const LocalOperator &local_operator) const
     {
-      return ShapeDataInClosure<LocalOperator,
-                                number,
-                                n_shape_values,
-                                n_co_shape_gradients,
-                                (PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE > 1)>(
-        local_operator, shape_values_host.data(), co_shape_gradients_host.data());
+      return ShapeDataInClosure<LocalOperator, number, n_shape_values>(local_operator,
+                                                                       shape_values_host.data());
     }
 #else
     template <typename LocalOperator>
@@ -485,15 +479,10 @@ namespace Portable
       {
         const auto data   = matrix_free.get_data(0);
         const auto values = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data.shape_values);
-        const auto co_gradients =
-          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data.co_shape_gradients);
-        AssertThrow(values.size() == shape_values_host.size() &&
-                      co_gradients.size() == co_shape_gradients_host.size(),
-                    ExcMessage("Shape data in the closure: unexpected sizes"));
+        AssertThrow(values.size() == shape_values_host.size(),
+                    ExcMessage("Shape values in the closure: unexpected size"));
         for (unsigned int i = 0; i < values.size(); ++i)
           shape_values_host[i] = values[i];
-        for (unsigned int i = 0; i < co_gradients.size(); ++i)
-          co_shape_gradients_host[i] = co_gradients[i];
       }
 #endif
 

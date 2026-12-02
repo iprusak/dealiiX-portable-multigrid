@@ -11,26 +11,23 @@ DEAL_II_NAMESPACE_OPEN
 
 namespace Portable
 {
-  // A batched local operator whose teams read the 1d shape values and, with
-  // with_co_gradients, the collocation gradients from the kernel closure
-  // (on CUDA a kernel argument or the constant buffer) in place of their
-  // copy in team memory. For measurements:
+  // A batched local operator whose teams read the 1d shape values from the
+  // kernel closure (on CUDA a kernel argument or the constant buffer) in
+  // place of their copy in team memory: all threads of a team read the same
+  // entry at a time. Not for the collocation gradients, which the threads
+  // index by their own point. For measurements:
   // PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE in ElasticityOperator.
-  template <typename LocalOperator, typename Number, int n_values, int n_co_gradients, bool with_co_gradients>
+  template <typename LocalOperator, typename Number, int n_values>
   class ShapeDataInClosure
   {
   public:
     static constexpr unsigned int n_q_points = LocalOperator::n_q_points;
 
-    ShapeDataInClosure(const LocalOperator &local_operator,
-                       const Number        *shape_values,
-                       const Number        *co_shape_gradients)
+    ShapeDataInClosure(const LocalOperator &local_operator, const Number *shape_values)
       : local_operator(local_operator)
     {
       for (int i = 0; i < n_values; ++i)
         this->shape_values[i] = shape_values[i];
-      for (int i = 0; i < n_co_gradients; ++i)
-        this->co_shape_gradients[i] = co_shape_gradients[i];
     }
 
     template <typename DataType>
@@ -45,15 +42,6 @@ namespace Portable
         {
           data->shared_data[1].shape_values = values;
         }
-      if (with_co_gradients)
-        {
-          const ViewType co_gradients(const_cast<Number *>(co_shape_gradients), n_co_gradients);
-          data->shared_data[0].co_shape_gradients = co_gradients;
-          if (data->n_dof_handler > 1)
-            {
-              data->shared_data[1].co_shape_gradients = co_gradients;
-            }
-        }
 
       local_operator(data, src, dst);
     }
@@ -61,7 +49,6 @@ namespace Portable
   private:
     LocalOperator local_operator;
     Number        shape_values[n_values];
-    Number        co_shape_gradients[n_co_gradients];
   };
 } // namespace Portable
 
