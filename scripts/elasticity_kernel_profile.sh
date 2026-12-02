@@ -8,8 +8,9 @@
 #
 #   BUILDS="build-a100 build-a100-closure1"   the first one is the reference
 #   DEGREE=4   MATERIAL=ogden5   DOFS=5.1e7   REPS=5
-#   KERNEL=linearized   linearized (the tangent), residual_linearize or
-#                       vmult_batched; the non-fused kernels
+#   KERNEL=linearized   linearized (the tangent), residual_linearize,
+#                       vmult_batched (the non-fused kernels) or benchmark
+#                       (vmult_benchmark)
 #   KERNEL_REGEX=       the kernel by its demangled name, in place of KERNEL
 #   LAUNCH_SKIP=2  LAUNCH_COUNT=4   matching launches skipped / profiled
 #   LAUNCH=        prefix of the program, e.g. "srun -n 1 --mpi=pspmix"
@@ -32,8 +33,11 @@ yes="[^,>]*(1|true)"
 case $KERNEL in
   linearized)         regex="LocalElasticityLinearizationOperator<.*FEEvaluation<[^>]*>, *$no, *$yes *>" ;;
   residual_linearize) regex="LocalElasticityLinearizationOperator<.*FEEvaluation<[^>]*>, *$no, *$no *>" ;;
-  vmult_batched)      regex="LocalElasticityOperator<.*FEEvaluation<[^>]*>, *$no *>" ;;
-  *) echo "KERNEL must be linearized, residual_linearize or vmult_batched"; exit 1 ;;
+  # the batched ApplyKernel closes right after its functor (or after the
+  # closure wrapper); deal.II's has one more argument
+  vmult_batched)      regex="LocalElasticityOperator<.*FEEvaluation<[^>]*>, *$no *>(, *[a-z]+, *[0-9]+ *>)? *>" ;;
+  benchmark)          regex="LinearElasticityKernel" ;;
+  *) echo "KERNEL must be linearized, residual_linearize, vmult_batched or benchmark"; exit 1 ;;
 esac
 regex=${KERNEL_REGEX:-$regex}
 
