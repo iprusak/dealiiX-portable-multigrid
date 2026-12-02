@@ -71,6 +71,10 @@
 #include <deal.II/base/function.h>
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/quadrature_lib.h>
+
+#include <deal.II/fe/fe_values.h>
+
+#include <limits>
 #include <deal.II/base/timer.h>
 
 #include <deal.II/distributed/tria.h>
@@ -393,7 +397,8 @@ run(const Options &options, const Material &material, const std::string &materia
   // R(u) - load F on the free DoFs; NaN where J <= 0 (Ogden)
   const auto compute_residual = [&](const double load)
   {
-    Timer timer;
+    const SolverTimings::Scope timing("residual + linearize");
+    Timer                      timer;
     fine_level.linearize(residual, u);
     residual.add(-load, force);
     residual.scale(free_mask);
@@ -577,17 +582,37 @@ run(const Options &options, const Material &material, const std::string &materia
               });
           du = 0.;
           Timer timer;
+          // the fine tangent as CG applies it, timed
+          struct TimedTangent
+          {
+            const FineLevel &tangent;
+
+            void
+            vmult(VectorType &dst, const VectorType &src) const
+            {
+              const SolverTimings::Scope timing("CG: tangent, fine level");
+              tangent.vmult(dst, src);
+            }
+          };
+          const TimedTangent timed_tangent{fine_level};
           if (pmg)
             {
-              pmg->update(u, it % options.amg_every == 0);
+              {
+                const SolverTimings::Scope timing("update");
+                pmg->update(u, it % options.amg_every == 0);
+              }
               pmg->n_coarse_iterations = 0;
+              const SolverTimings::Scope timing("CG");
               if (options.flexible_cg)
-                fcg.solve(fine_level, du, residual, *pmg);
+                fcg.solve(timed_tangent, du, residual, *pmg);
               else
-                cg.solve(fine_level, du, residual, *pmg);
+                cg.solve(timed_tangent, du, residual, *pmg);
             }
           else
-            cg.solve(fine_level, du, residual, identity);
+            {
+              const SolverTimings::Scope timing("CG");
+              cg.solve(timed_tangent, du, residual, identity);
+            }
           Kokkos::fence();
           time_cg += timer.wall_time();
 
@@ -623,6 +648,115 @@ run(const Options &options, const Material &material, const std::string &materia
         print_macroscopic(load);
       if (output)
         write_solution(step, load);
+#ifdef NEWTON_STORED_DATA_DIAGNOSTIC
+      // the folded linearization data at the quadrature points of the
+      // deformed state, in double and rounded to float
+      if constexpr (Portable::HasFoldedLinearization<Material>::value)
+        {
+          LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+          rw.import_elements(u, VectorOperation::insert);
+          LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> u_host(locally_owned_dofs,
+                                                                               locally_relevant_dofs,
+                                                                               comm);
+          u_host.import_elements(rw, VectorOperation::insert);
+          constraints.distribute(u_host);
+          u_host.update_ghost_values();
+
+          const QGauss<dim>                   quadrature(degree + 1);
+          FEValues<dim>                       fe_values(mapping, fe, quadrature, update_gradients);
+          const FEValuesExtractors::Vector    displacement(0);
+          std::vector<Tensor<2, dim, Number>> gradients(quadrature.size());
+
+          constexpr unsigned int n_groups            = 5;
+          const char            *names[n_groups]     = {"F N", "N", "s", "A", "B"};
+          const unsigned int     begin[n_groups + 1] = {0, 9, 15, 18, 24, 27};
+          double                 abs_min[n_groups], abs_max[n_groups], rel_err[n_groups];
+          for (unsigned int g = 0; g < n_groups; ++g)
+            {
+              abs_min[g] = std::numeric_limits<double>::max();
+              abs_max[g] = 0.;
+              rel_err[g] = 0.;
+            }
+          double stretch_min = std::numeric_limits<double>::max(), stretch_max = 0.;
+          double J_min = std::numeric_limits<double>::max(), J_max = 0.;
+          double tangent_max = 0., tangent_sum = 0., n_samples = 0.;
+
+          // three fixed directions of unit Frobenius norm
+          Tensor<2, dim, Number> directions[3];
+          for (unsigned int k = 0; k < 3; ++k)
+            {
+              for (unsigned int i = 0; i < dim; ++i)
+                for (unsigned int j = 0; j < dim; ++j)
+                  directions[k][i][j] = std::sin(1.3 * (k + 1) + 2.1 * i + 0.7 * j * (k + 2));
+              directions[k] /= directions[k].norm();
+            }
+
+          for (const auto &cell : dof_handler.active_cell_iterators())
+            if (cell->is_locally_owned())
+              {
+                fe_values.reinit(cell);
+                fe_values[displacement].get_function_gradients(u_host, gradients);
+                for (const auto &grad_u : gradients)
+                  {
+                    const auto data  = material.folded_linearization_data(grad_u);
+                    auto       data_f = data;
+                    for (unsigned int c = 0; c < 27; ++c)
+                      data_f.v[c] = static_cast<double>(static_cast<float>(data.v[c]));
+
+                    for (unsigned int g = 0; g < n_groups; ++g)
+                      for (unsigned int c = begin[g]; c < begin[g + 1]; ++c)
+                        {
+                          const double a = std::abs(data.v[c]);
+                          abs_min[g]     = std::min(abs_min[g], a);
+                          abs_max[g]     = std::max(abs_max[g], a);
+                          if (a > 0.)
+                            rel_err[g] = std::max(rel_err[g], std::abs(data_f.v[c] - data.v[c]) / a);
+                        }
+
+                    Tensor<2, dim, Number> F = grad_u;
+                    for (unsigned int d = 0; d < dim; ++d)
+                      F[d][d] += 1.;
+                    const double J = determinant(F);
+                    J_min          = std::min(J_min, J);
+                    J_max          = std::max(J_max, J);
+                    for (unsigned int a = 0; a < dim; ++a)
+                      {
+                        double sum = 0.;
+                        for (unsigned int i = 0; i < dim; ++i)
+                          sum += data.v[i + dim * a] * data.v[i + dim * a];
+                        stretch_min = std::min(stretch_min, std::sqrt(sum));
+                        stretch_max = std::max(stretch_max, std::sqrt(sum));
+                      }
+
+                    for (const auto &G : directions)
+                      {
+                        const auto   dP   = Material::folded_linearized_stress(data, G);
+                        const auto   dP_f = Material::folded_linearized_stress(data_f, G);
+                        const double err  = (dP_f - dP).norm() / dP.norm();
+                        tangent_max       = std::max(tangent_max, err);
+                        tangent_sum += err;
+                        n_samples += 1.;
+                      }
+                  }
+              }
+
+          pcout << "  stored data at the " << Utilities::MPI::sum(n_samples, comm) / 3.
+                << " quadrature points, double against float:" << std::endl
+                << "    stretches " << Utilities::MPI::min(stretch_min, comm) << " .. "
+                << Utilities::MPI::max(stretch_max, comm) << ", J "
+                << Utilities::MPI::min(J_min, comm) << " .. " << Utilities::MPI::max(J_max, comm)
+                << std::endl;
+          for (unsigned int g = 0; g < n_groups; ++g)
+            pcout << "    " << std::setw(4) << names[g] << ": |value| "
+                  << Utilities::MPI::min(abs_min[g], comm) << " .. "
+                  << Utilities::MPI::max(abs_max[g], comm) << ", max rel. rounding error "
+                  << Utilities::MPI::max(rel_err[g], comm) << std::endl;
+          pcout << "    tangent dP(G), 3 directions per point: rel. difference max "
+                << Utilities::MPI::max(tangent_max, comm) << ", mean "
+                << Utilities::MPI::sum(tangent_sum, comm) / Utilities::MPI::sum(n_samples, comm)
+                << std::endl;
+        }
+#endif
     }
 
   pcout << "max |u| = " << u.linfty_norm() << ", Newton iterations " << n_newton_total
@@ -636,6 +770,7 @@ run(const Options &options, const Material &material, const std::string &materia
         << "time: residual " << time_residual << " s, CG " << time_cg << " s ("
         << (n_cg_total > 0 ? 1e3 * time_cg / n_cg_total : 0.) << " ms per CG iteration)"
         << std::endl;
+  SolverTimings::print(pcout);
 
   return 0;
 }
@@ -770,7 +905,14 @@ main(int argc, char *argv[])
     }
   else if (options.material == "ogden")
     {
-      Portable::OgdenMaterial<dim, Number> material{6.24, 16.714, 935., 4.456, 2.1e4};
+#ifndef NEWTON_OGDEN_LINEARIZATION
+#  define NEWTON_OGDEN_LINEARIZATION gradient
+#endif
+      Portable::OgdenMaterial<dim,
+                              Number,
+                              Portable::EigenSolver::closed_form,
+                              Portable::OgdenLinearization::NEWTON_OGDEN_LINEARIZATION>
+        material{6.24, 16.714, 935., 4.456, 2.1e4};
       if (!options.ogden_parameters.empty())
         {
           std::vector<double> p;
