@@ -75,7 +75,8 @@ public:
 
   double t_assemble = 0., t_setup = 0.;
 
-private:
+  // the parts of rebuild(); public because nvcc does not take device lambdas
+  // in private member functions
   void
   assemble_on_host(const VectorType &u);
 
@@ -86,6 +87,8 @@ private:
 
   void
   assemble_by_probing(const LevelMatrixType &level_operator);
+
+private:
 
   using MemorySpaceType = MemorySpace::Default;
   using MatrixType      = LinearAlgebra::TpetraWrappers::SparseMatrix<Number, MemorySpaceType>;
