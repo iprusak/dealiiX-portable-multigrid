@@ -157,6 +157,7 @@ struct Options
   bool           extrapolate      = false;
   CoarseSolver   coarse_solver    = CoarseSolver::cg;
   unsigned int   amg_every        = 1;
+  std::string    amg_assembly     = "host";
   bool           macroscopic      = false;
   unsigned int   smoothing_degree = 5;
 };
@@ -291,6 +292,7 @@ run(const Options &options, const Material &material, const std::string &materia
                                                                 options.smoothing_degree,
                                                                 options.coarse_tolerance,
                                                                 options.coarse_solver);
+      pmg->set_coarse_assembly(options.amg_assembly);
       pcout << "p-multigrid: degrees";
       for (unsigned int l = pmg->n_levels(); l-- > 0;)
         pcout << " " << pmg->degree(l);
@@ -836,6 +838,8 @@ main(int argc, char *argv[])
         options.coarse_solver = CoarseSolver::amg_vcycle;
       else if (a.rfind("--amg-every=", 0) == 0)
         options.amg_every = std::stoi(a.substr(12));
+      else if (a.rfind("--amg-assembly=", 0) == 0)
+        options.amg_assembly = a.substr(15);
       else if (a.rfind("--coarse-tol=", 0) == 0)
         options.coarse_tolerance = std::stod(a.substr(13));
       else if (a.rfind("--smoothing-degree=", 0) == 0)

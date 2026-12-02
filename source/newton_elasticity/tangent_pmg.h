@@ -20,6 +20,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "multigrid/portable_polynomial_transfer.h"
@@ -68,6 +69,11 @@ public:
   // AMG on the coarse level is rebuilt only if asked to
   void
   update(const VectorType &u_fine, const bool rebuild_coarse_amg = true);
+
+  // how the matrix of the AMG coarse solver is assembled: host, probe or
+  // check (TangentMueLu::Assembly)
+  void
+  set_coarse_assembly(const std::string &assembly);
 
   void
   vmult(VectorType &dst, const VectorType &src) const;
@@ -218,6 +224,26 @@ TangentPMG<dim, Number, Material>::TangentPMG(
 
 
 template <int dim, typename Number, typename Material>
+void
+TangentPMG<dim, Number, Material>::set_coarse_assembly(const std::string &assembly)
+{
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+  if (coarse_amg)
+    {
+      using Assembly = typename TangentMueLu<dim, Number, Material>::Assembly;
+      AssertThrow(assembly == "host" || assembly == "probe" || assembly == "check",
+                  ExcMessage("--amg-assembly must be host, probe or check"));
+      coarse_amg->assembly =
+        (assembly == "host") ? Assembly::host : (assembly == "probe") ? Assembly::probe : Assembly::check;
+    }
+#else
+  (void)assembly;
+#endif
+}
+
+
+
+template <int dim, typename Number, typename Material>
 double
 TangentPMG<dim, Number, Material>::coarse_assemble_time() const
 {
@@ -299,7 +325,7 @@ TangentPMG<dim, Number, Material>::update(const VectorType &u_fine, const bool r
 
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
   if (coarse_amg && rebuild_coarse_amg)
-    coarse_amg->rebuild(n > 1 ? levels[0].state : u_fine);
+    coarse_amg->rebuild(n > 1 ? levels[0].state : u_fine, levels[0].matrix);
 #endif
 
   for (unsigned int l = 0; l < n; ++l)

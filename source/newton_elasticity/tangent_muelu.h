@@ -34,6 +34,7 @@
 
 #  include <memory>
 
+#  include "base/portable_laplace_operator_base.h"
 #  include "solver_timings.h"
 
 DEAL_II_NAMESPACE_OPEN
@@ -49,9 +50,23 @@ public:
                const AffineConstraints<Number> &constraints,
                const Material                  &material);
 
-  // assemble the tangent at u and set up the hierarchy
+  using LevelMatrixType = Portable::LaplaceOperatorBase<dim, VectorType>;
+
+  // host: FEValues loop on the host; probe: one application of the level
+  // operator per color of DoFs, the matrix values written on the device (one
+  // rank only); check: both, with the largest difference printed
+  enum class Assembly
+  {
+    host,
+    probe,
+    check
+  };
+  Assembly assembly = Assembly::host;
+
+  // the tangent at u as a matrix (level_operator: the matrix-free tangent,
+  // linearized at u, for probe and check) and the hierarchy
   void
-  rebuild(const VectorType &u);
+  rebuild(const VectorType &u, const LevelMatrixType *level_operator = nullptr);
 
   // one V-cycle on the free DoFs, identity on the constrained ones (as the
   // matrix-free operator)
@@ -61,6 +76,17 @@ public:
   double t_assemble = 0., t_setup = 0.;
 
 private:
+  void
+  assemble_on_host(const VectorType &u);
+
+  // colors of the DoFs and, sorted by the color of their column, the matrix
+  // entries with their rows
+  void
+  setup_probing();
+
+  void
+  assemble_by_probing(const LevelMatrixType &level_operator);
+
   using MemorySpaceType = MemorySpace::Default;
   using MatrixType      = LinearAlgebra::TpetraWrappers::SparseMatrix<Number, MemorySpaceType>;
   using TpetraVector    = LinearAlgebra::TpetraWrappers::Vector<Number, MemorySpaceType>;
@@ -87,6 +113,16 @@ private:
   // 1 on the free DoFs, 0 on the constrained ones
   VectorType         free_mask;
   mutable VectorType masked_src;
+
+  // probing: color of each DoF; entries [color_begin[c], color_begin[c + 1])
+  // are those with a column of color c
+  using DeviceSpace = MemorySpaceType::kokkos_space;
+  unsigned int                              n_colors = 0;
+  Kokkos::View<unsigned int *, DeviceSpace> dof_color;
+  Kokkos::View<unsigned int *, DeviceSpace> entry_index;
+  Kokkos::View<unsigned int *, DeviceSpace> entry_row;
+  std::vector<unsigned int>                 color_begin;
+  VectorType                                probe, response;
 };
 
 
@@ -130,11 +166,8 @@ TangentMueLu<dim, Number, Material>::TangentMueLu(const DoFHandler<dim>         
 
 template <int dim, typename Number, typename Material>
 void
-TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
+TangentMueLu<dim, Number, Material>::assemble_on_host(const VectorType &u)
 {
-  Timer timer;
-  auto  timing = std::make_unique<SolverTimings::Scope>("update: AMG assembly (host)");
-
   // 1. u with ghost values on the host
   LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
   rw.import_elements(u, VectorOperation::insert);
@@ -178,9 +211,193 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
         constraints.distribute_local_to_global(cell_matrix, dof_indices, matrix);
       }
   matrix.compress(VectorOperation::add);
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentMueLu<dim, Number, Material>::setup_probing()
+{
+  AssertThrow(Utilities::MPI::n_mpi_processes(comm) == 1,
+              ExcMessage("Assembly by probing needs a coloring across the ranks: one rank only."));
+  const SolverTimings::Scope timing("update: AMG assembly (probing): coloring, once");
+
+  const auto        &crs     = matrix.trilinos_matrix();
+  const auto         local   = crs.getLocalMatrixHost();
+  const auto         row_ptr = local.graph.row_map;
+  const auto         columns = local.graph.entries;
+  const unsigned int n       = local.numRows();
+  const unsigned int n_nz    = columns.extent(0);
+  const auto         row_map = crs.getRowMap();
+  const auto         col_map = crs.getColMap();
+
+  // row and column of an entry as indices into the deal.II vectors
+  std::vector<unsigned int> dof_of_row(n), dof_of_column(col_map->getLocalNumElements());
+  for (unsigned int r = 0; r < n; ++r)
+    dof_of_row[r] = locally_owned_dofs.index_within_set(row_map->getGlobalElement(r));
+  for (unsigned int c = 0; c < dof_of_column.size(); ++c)
+    dof_of_column[c] = locally_owned_dofs.index_within_set(col_map->getGlobalElement(c));
+  std::vector<unsigned int> row_of_dof(n);
+  for (unsigned int r = 0; r < n; ++r)
+    row_of_dof[dof_of_row[r]] = r;
+
+  // greedy: two DoFs with a common row get different colors (the pattern is
+  // symmetric: the rows of column j are the columns of row j)
+  const unsigned int        none = numbers::invalid_unsigned_int;
+  std::vector<unsigned int> color(n, none);
+  std::vector<unsigned int> taken_by;
+  n_colors = 0;
+  for (unsigned int dof = 0; dof < n; ++dof)
+    {
+      const unsigned int row_j = row_of_dof[dof];
+      for (auto k = row_ptr(row_j); k < row_ptr(row_j + 1); ++k)
+        {
+          const unsigned int r = row_of_dof[dof_of_column[columns(k)]];
+          for (auto l = row_ptr(r); l < row_ptr(r + 1); ++l)
+            {
+              const unsigned int c = color[dof_of_column[columns(l)]];
+              if (c != none)
+                taken_by[c] = dof;
+            }
+        }
+      unsigned int c = 0;
+      while (c < n_colors && taken_by[c] == dof)
+        ++c;
+      if (c == n_colors)
+        {
+          ++n_colors;
+          taken_by.push_back(none);
+        }
+      color[dof] = c;
+    }
+
+  // entries by the color of their column
+  color_begin.assign(n_colors + 1, 0);
+  for (unsigned int k = 0; k < n_nz; ++k)
+    ++color_begin[color[dof_of_column[columns(k)]] + 1];
+  for (unsigned int c = 0; c < n_colors; ++c)
+    color_begin[c + 1] += color_begin[c];
+
+  Kokkos::View<unsigned int *, Kokkos::HostSpace> index_host("probing entry index", n_nz);
+  Kokkos::View<unsigned int *, Kokkos::HostSpace> row_host("probing entry row", n_nz);
+  Kokkos::View<unsigned int *, Kokkos::HostSpace> color_host("probing dof color", n);
+  std::vector<unsigned int>                       next(color_begin.begin(), color_begin.end() - 1);
+  for (unsigned int r = 0; r < n; ++r)
+    for (auto k = row_ptr(r); k < row_ptr(r + 1); ++k)
+      {
+        const unsigned int position = next[color[dof_of_column[columns(k)]]]++;
+        index_host(position)        = k;
+        row_host(position)          = dof_of_row[r];
+      }
+  for (unsigned int dof = 0; dof < n; ++dof)
+    color_host(dof) = color[dof];
+
+  entry_index = Kokkos::create_mirror_view_and_copy(DeviceSpace(), index_host);
+  entry_row   = Kokkos::create_mirror_view_and_copy(DeviceSpace(), row_host);
+  dof_color   = Kokkos::create_mirror_view_and_copy(DeviceSpace(), color_host);
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentMueLu<dim, Number, Material>::assemble_by_probing(const LevelMatrixType &level_operator)
+{
+  if (n_colors == 0)
+    {
+      setup_probing();
+      level_operator.initialize_dof_vector(probe);
+      level_operator.initialize_dof_vector(response);
+    }
+
+  const unsigned int n      = probe.locally_owned_size();
+  auto               values = matrix.trilinos_matrix().getLocalValuesDevice(Tpetra::Access::OverwriteAll);
+  using ExecutionSpace      = DeviceSpace::execution_space;
+
+  for (unsigned int c = 0; c < n_colors; ++c)
+    {
+      {
+        const auto                          colors = dof_color;
+        Kokkos::View<Number *, DeviceSpace> x(probe.get_values(), n);
+        Kokkos::parallel_for(
+          "TangentMueLu probe vector",
+          Kokkos::RangePolicy<ExecutionSpace>(0, n),
+          KOKKOS_LAMBDA(const unsigned int i) { x(i) = (colors(i) == c) ? Number(1.) : Number(0.); });
+      }
+      level_operator.vmult(response, probe);
+      {
+        const auto                                index = entry_index;
+        const auto                                rows  = entry_row;
+        Kokkos::View<const Number *, DeviceSpace> y(response.get_values(), n);
+        Kokkos::parallel_for(
+          "TangentMueLu matrix values",
+          Kokkos::RangePolicy<ExecutionSpace>(color_begin[c], color_begin[c + 1]),
+          KOKKOS_LAMBDA(const unsigned int t) { values(index(t)) = y(rows(t)); });
+      }
+    }
+  Kokkos::fence();
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMatrixType *level_operator)
+{
+  Timer timer;
+  AssertThrow(assembly == Assembly::host || level_operator != nullptr,
+              ExcMessage("Assembly by probing needs the level operator."));
+
+  if (assembly != Assembly::probe)
+    {
+      const SolverTimings::Scope timing("update: AMG assembly (host)");
+      assemble_on_host(u);
+    }
+  if (assembly != Assembly::host)
+    {
+      // check: keep the values of the host assembly
+      std::vector<Number> host_values;
+      if (assembly == Assembly::check)
+        {
+          const auto values = matrix.trilinos_matrix().getLocalValuesHost(Tpetra::Access::ReadOnly);
+          host_values.assign(values.data(), values.data() + values.extent(0));
+        }
+      {
+        const SolverTimings::Scope timing("update: AMG assembly (probing)");
+        assemble_by_probing(*level_operator);
+      }
+      if (assembly == Assembly::check)
+        {
+          // the constrained rows hold only their diagonal, scaled differently
+          const auto  &crs     = matrix.trilinos_matrix();
+          const auto   local   = crs.getLocalMatrixHost();
+          const auto   values  = crs.getLocalValuesHost(Tpetra::Access::ReadOnly);
+          const auto   row_ptr = local.graph.row_map;
+          double       max_difference = 0., max_value = 0.;
+          unsigned int n_constrained_rows = 0;
+          for (unsigned int r = 0; r < local.numRows(); ++r)
+            {
+              if (constraints.is_constrained(crs.getRowMap()->getGlobalElement(r)))
+                {
+                  ++n_constrained_rows;
+                  continue;
+                }
+              for (auto k = row_ptr(r); k < row_ptr(r + 1); ++k)
+                {
+                  max_difference = std::max(max_difference, std::abs(values(k) - host_values[k]));
+                  max_value      = std::max(max_value, std::abs(host_values[k]));
+                }
+            }
+          std::cout << "  AMG matrix, probing against host assembly: " << n_colors
+                    << " colors, largest entry " << max_value << ", largest difference "
+                    << max_difference << " (" << n_constrained_rows << " constrained rows left out)"
+                    << std::endl;
+        }
+    }
   t_assemble += timer.wall_time();
-  timing.reset();
-  timing = std::make_unique<SolverTimings::Scope>("update: AMG setup");
+  auto timing = std::make_unique<SolverTimings::Scope>("update: AMG setup");
+  timer.restart();
 
   // 3. hierarchy: dim DoFs per node, rigid body modes as near null space
   timer.restart();
