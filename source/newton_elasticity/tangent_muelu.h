@@ -379,7 +379,7 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
           const auto   row_ptr = local.graph.row_map;
           double       max_difference = 0., max_value = 0.;
           unsigned int n_constrained_rows = 0;
-          for (unsigned int r = 0; r < local.numRows(); ++r)
+          for (unsigned int r = 0; r < static_cast<unsigned int>(local.numRows()); ++r)
             {
               if (constraints.is_constrained(crs.getRowMap()->getGlobalElement(r)))
                 {
