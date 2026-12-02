@@ -291,7 +291,11 @@ run(const double       target_n_dofs,
   pcout << material_name<Material>() << " degree=" << degree << " n_q_points_1d=" << degree + 1
         << " ranks=" << Utilities::MPI::n_mpi_processes(comm)
         << " cells=" << tria.n_global_active_cells() << " (" << mesh_description
-        << ") dofs=" << n_dofs << std::endl
+        << ") dofs=" << n_dofs
+#ifdef PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
+        << " shape data in closure=" << PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
+#endif
+        << std::endl
         << "  setup " << std::setprecision(3) << setup_time << " s, device memory per rank: max "
         << memory_max << " GiB, of which operator + vectors " << memory_op_max << " GiB ("
         << memory_op_max * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
@@ -308,11 +312,7 @@ run(const double       target_n_dofs,
       pcout << "  stored linearization data (" << Operator::n_linearization_components
             << " numbers per point) per rank: max " << memory_state << " GiB ("
             << memory_state * (1u << 30) / (n_dofs / double(Utilities::MPI::n_mpi_processes(comm)))
-            << " bytes/dof)"
-#ifdef PORTABLE_ELASTICITY_LINEARIZATION_LAYOUT_RIGHT
-            << ", LayoutRight"
-#endif
-            << std::endl;
+            << " bytes/dof)" << std::endl;
     }
 
   // new_reference: compare this and the following variants with this one

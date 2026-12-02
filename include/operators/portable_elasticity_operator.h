@@ -17,6 +17,7 @@
 #include <deal.II/matrix_free/shape_info.h>
 #include <deal.II/matrix_free/tools.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -28,6 +29,7 @@
 #include "kernels/elasticity_benchmark_kernel.h"
 #include "kernels/portable_elasticity_diagonal_kernel.h"
 #include "kernels/portable_local_elasticity_operator.h"
+#include "kernels/portable_shape_data_in_closure.h"
 #include "matrix_free_dealii/portable_batched_cell_loop.h"
 #include "matrix_free_dealii/portable_batched_fe_evaluation.h"
 
@@ -400,6 +402,36 @@ namespace Portable
     // cells per batch of all batched variants
     unsigned int requested_batch_size;
 
+    // PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE = 1: the batched kernels read
+    // the 1d shape values from their closure, = 2: also the collocation
+    // gradients (kernels/portable_shape_data_in_closure.h); for measurements
+#ifdef PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
+    static constexpr int n_shape_values       = (fe_degree + 1) * n_q_points_1d;
+    static constexpr int n_co_shape_gradients = n_q_points_1d * n_q_points_1d;
+
+    std::array<number, n_shape_values>       shape_values_host{};
+    std::array<number, n_co_shape_gradients> co_shape_gradients_host{};
+
+    template <typename LocalOperator>
+    auto
+    with_shape_data(const LocalOperator &local_operator) const
+    {
+      return ShapeDataInClosure<LocalOperator,
+                                number,
+                                n_shape_values,
+                                n_co_shape_gradients,
+                                (PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE > 1)>(
+        local_operator, shape_values_host.data(), co_shape_gradients_host.data());
+    }
+#else
+    template <typename LocalOperator>
+    const LocalOperator &
+    with_shape_data(const LocalOperator &local_operator) const
+    {
+      return local_operator;
+    }
+#endif
+
     // per color, for vmult_benchmark()
     std::vector<BenchmarkKernel>                                            benchmark_kernels;
     std::vector<BK3Kernel>                                                  bk3_kernels;
@@ -447,6 +479,23 @@ namespace Portable
     for (unsigned int color = 0; color < colored_graph.size(); ++color)
       n_q_points_total += static_cast<std::size_t>(matrix_free.get_data(color).n_cells) *
                           Utilities::pow(n_q_points_1d, dim);
+
+#ifdef PORTABLE_ELASTICITY_SHAPE_DATA_IN_CLOSURE
+    if (colored_graph.size() > 0)
+      {
+        const auto data   = matrix_free.get_data(0);
+        const auto values = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data.shape_values);
+        const auto co_gradients =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), data.co_shape_gradients);
+        AssertThrow(values.size() == shape_values_host.size() &&
+                      co_gradients.size() == co_shape_gradients_host.size(),
+                    ExcMessage("Shape data in the closure: unexpected sizes"));
+        for (unsigned int i = 0; i < values.size(); ++i)
+          shape_values_host[i] = values[i];
+        for (unsigned int i = 0; i < co_gradients.size(); ++i)
+          co_shape_gradients_host[i] = co_gradients[i];
+      }
+#endif
 
     if constexpr (has_benchmark_kernel)
       {
@@ -557,7 +606,7 @@ namespace Portable
     dst = 0.;
 
     Copy::Portable::internal::batched::cell_loop(
-      matrix_free, BatchedLocalOperator(material), src, dst, requested_batch_size);
+      matrix_free, with_shape_data(BatchedLocalOperator(material)), src, dst, requested_batch_size);
 
     matrix_free.copy_constrained_values(src, dst);
   }
@@ -638,7 +687,7 @@ namespace Portable
     dst = 0.;
 
     Copy::Portable::internal::batched::cell_loop(
-      matrix_free, FusedLocalOperator(material), src, dst, requested_batch_size);
+      matrix_free, with_shape_data(FusedLocalOperator(material)), src, dst, requested_batch_size);
 
     matrix_free.copy_constrained_values(src, dst);
   }
@@ -741,7 +790,7 @@ namespace Portable
 
     Copy::Portable::internal::batched::cell_loop(
       matrix_free,
-      LinearizationLocalOperator<fused, false>(material, linearization_data),
+      with_shape_data(LinearizationLocalOperator<fused, false>(material, linearization_data)),
       u,
       residual,
       requested_batch_size);
@@ -766,7 +815,7 @@ namespace Portable
 
     Copy::Portable::internal::batched::cell_loop(
       matrix_free,
-      LinearizationLocalOperator<fused, true>(material, linearization_data),
+      with_shape_data(LinearizationLocalOperator<fused, true>(material, linearization_data)),
       src,
       dst,
       requested_batch_size);
@@ -825,8 +874,9 @@ namespace Portable
         const int batch_size = batched::compute_batch_size<dim, number>(
           LocalOperator::n_q_points, n_dof_handler, colored_data, requested_batch_size);
 
-        const batched::ApplyKernel<dim, number, LocalOperator> apply_kernel{
-          LocalOperator(material, u_device),
+        const auto local_operator = with_shape_data(LocalOperator(material, u_device));
+        const batched::ApplyKernel<dim, number, std::decay_t<decltype(local_operator)>> apply_kernel{
+          local_operator,
           n_dof_handler,
           colored_data,
           batch_size,

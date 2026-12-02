@@ -1074,21 +1074,14 @@ namespace Portable
   // Data (a LinearizationData type) at all quadrature points of all colors,
   // component c of point q of cell c' at values(n_q_points c' + q, c);
   // LayoutLeft: the point index runs fastest. Never allocated for
-  // n_components = 0. PORTABLE_ELASTICITY_LINEARIZATION_LAYOUT_RIGHT: the
-  // components of a point next to each other, for measurements.
+  // n_components = 0.
   template <typename Number, typename Data>
   struct QuadraturePointData
   {
     static constexpr unsigned int n_components = Data::n_components;
 
-#ifdef PORTABLE_ELASTICITY_LINEARIZATION_LAYOUT_RIGHT
-    using Layout = Kokkos::LayoutRight;
-#else
-    using Layout = Kokkos::LayoutLeft;
-#endif
-
     using ViewType = Kokkos::View<Number *[(n_components > 0 ? n_components : 1)],
-                                  Layout,
+                                  Kokkos::LayoutLeft,
                                   MemorySpace::Default::kokkos_space>;
 
     ViewType values;
