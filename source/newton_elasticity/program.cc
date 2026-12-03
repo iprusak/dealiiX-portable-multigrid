@@ -61,7 +61,12 @@
 // the multigrid is a fixed operator and --outer=cg applies); also for
 // degree 1, where the V-cycle is the whole preconditioner. --amg-every=K
 // rebuilds the MueLu hierarchy in every K-th Newton iteration of a load step
-// (default 1; large K: once per load step).
+// (default 1; large K: once per load step). --amg-adaptive=f keeps the
+// hierarchy over Newton iterations and load steps and rebuilds it once a solve
+// needed more than f times the CG iterations per digit of the first solve
+// after the last rebuild (e.g. 1.3); solves over less than 3 digits do not
+// count. --amg-timers prints MueLu's own timers of the setup at the end.
+// --amg-deterministic asks MueLu for its deterministic aggregation.
 //
 // E.g. with alveolar_hex_small.msh (not in this repository), 55200 hexes of
 // an idealized alveolar (Kelvin foam) geometry in [0, 1]^3:
@@ -157,6 +162,9 @@ struct Options
   bool           extrapolate      = false;
   CoarseSolver   coarse_solver    = CoarseSolver::cg;
   unsigned int   amg_every        = 1;
+  double         amg_adaptive      = 0.;
+  bool           amg_timers        = false;
+  bool           amg_deterministic = false;
   std::string    amg_assembly     = "host";
   bool           macroscopic      = false;
   unsigned int   smoothing_degree = 5;
@@ -293,6 +301,8 @@ run(const Options &options, const Material &material, const std::string &materia
                                                                 options.coarse_tolerance,
                                                                 options.coarse_solver);
       pmg->set_coarse_assembly(options.amg_assembly);
+      pmg->set_coarse_timers(options.amg_timers);
+      pmg->set_coarse_deterministic(options.amg_deterministic);
       pcout << "p-multigrid: degrees";
       for (unsigned int l = pmg->n_levels(); l-- > 0;)
         pcout << " " << pmg->degree(l);
@@ -392,6 +402,12 @@ run(const Options &options, const Material &material, const std::string &materia
 
   double       time_residual = 0., time_cg = 0.;
   unsigned int n_newton_total = 0, n_cg_total = 0, n_coarse_total = 0, n_step_cuts = 0;
+
+  // --amg-adaptive: CG iterations per digit of the first solve after the last
+  // rebuild of the AMG hierarchy (0: none yet), and whether to rebuild next
+  double       amg_reference_rate = 0.;
+  bool         amg_rebuild_next   = true;
+  unsigned int n_amg_rebuilds     = 0;
 
   constexpr unsigned int max_newton    = 30;
   constexpr unsigned int max_step_cuts = 10;
@@ -597,12 +613,21 @@ run(const Options &options, const Material &material, const std::string &materia
             }
           };
           const TimedTangent timed_tangent{fine_level};
+          bool               rebuild_amg = false;
           if (pmg)
             {
+              rebuild_amg =
+                options.amg_adaptive > 0. ? amg_rebuild_next : (it % options.amg_every == 0);
               {
                 const SolverTimings::Scope timing("update");
-                pmg->update(u, it % options.amg_every == 0);
+                pmg->update(u, rebuild_amg);
               }
+              if (rebuild_amg)
+                {
+                  amg_reference_rate = 0.;
+                  amg_rebuild_next   = false;
+                  ++n_amg_rebuilds;
+                }
               pmg->n_coarse_iterations = 0;
               const SolverTimings::Scope timing("CG");
               if (options.flexible_cg)
@@ -619,6 +644,21 @@ run(const Options &options, const Material &material, const std::string &materia
           time_cg += timer.wall_time();
 
           pcout << "  CG " << control.last_step();
+          if (pmg && options.amg_adaptive > 0.)
+            {
+              const double digits =
+                std::log10(control.initial_value() / std::max(control.last_value(), 1e-300));
+              const double rate = control.last_step() / std::max(digits, 1e-3);
+              if (digits >= 3.)
+                {
+                  if (amg_reference_rate == 0.)
+                    amg_reference_rate = rate;
+                  else if (rate > options.amg_adaptive * amg_reference_rate)
+                    amg_rebuild_next = true;
+                }
+              pcout << " [" << std::setprecision(3) << rate << " per digit"
+                    << (rebuild_amg ? ", AMG rebuilt" : "") << "]" << std::setprecision(6);
+            }
           if (pmg)
             {
               pcout << " (coarse CG " << pmg->n_coarse_iterations << ")";
@@ -773,6 +813,12 @@ run(const Options &options, const Material &material, const std::string &materia
         << (n_cg_total > 0 ? 1e3 * time_cg / n_cg_total : 0.) << " ms per CG iteration)"
         << std::endl;
   SolverTimings::print(pcout);
+  if (pmg && options.coarse_solver != CoarseSolver::cg)
+    {
+      pcout << "AMG hierarchies built: " << n_amg_rebuilds << std::endl;
+      if (options.amg_timers && pcout.is_active())
+        pmg->print_coarse_timers(std::cout);
+    }
 
   return 0;
 }
@@ -838,6 +884,12 @@ main(int argc, char *argv[])
         options.coarse_solver = CoarseSolver::amg_vcycle;
       else if (a.rfind("--amg-every=", 0) == 0)
         options.amg_every = std::stoi(a.substr(12));
+      else if (a.rfind("--amg-adaptive=", 0) == 0)
+        options.amg_adaptive = std::stod(a.substr(15));
+      else if (a == "--amg-timers")
+        options.amg_timers = true;
+      else if (a == "--amg-deterministic")
+        options.amg_deterministic = true;
       else if (a.rfind("--amg-assembly=", 0) == 0)
         options.amg_assembly = a.substr(15);
       else if (a.rfind("--coarse-tol=", 0) == 0)
@@ -874,7 +926,8 @@ main(int argc, char *argv[])
                 << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg]"
                 << " [--youngs=E] [--newton-rel=tol] [--newton-abs=tol] [--cg-abs=tol]"
                 << " [--first-step=f] [--extrapolate]"
-                << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--coarse-tol=tol]"
+                << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
+                << " [--amg-deterministic] [--coarse-tol=tol]"
                 << " [--smoothing-degree=k] [--macroscopic]" << std::endl;
     return 1;
   };

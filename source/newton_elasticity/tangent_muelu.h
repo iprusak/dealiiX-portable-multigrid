@@ -30,7 +30,11 @@
 #  include <deal.II/lac/trilinos_tpetra_sparse_matrix.h>
 #  include <deal.II/lac/trilinos_tpetra_vector.h>
 
+#  include <MueLu_VerboseObject.hpp>
+#  include <Teuchos_FancyOStream.hpp>
 #  include <Teuchos_ParameterList.hpp>
+#  include <Teuchos_TimeMonitor.hpp>
+#  include <Teuchos_oblackholestream.hpp>
 
 #  include <memory>
 
@@ -62,6 +66,12 @@ public:
     check
   };
   Assembly assembly = Assembly::host;
+
+  // let MueLu time the parts of its setup (Teuchos::TimeMonitor)
+  bool timers = false;
+
+  // MueLu's aggregation with a result that does not depend on the run
+  bool deterministic = false;
 
   // the tangent at u as a matrix (level_operator: the matrix-free tangent,
   // linearized at u, for probe and check) and the hierarchy
@@ -412,8 +422,14 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
   list.set("coarse: type", "KLU2");
   list.set("coarse: max size", 2000);
   list.set("cycle type", "V");
-  list.set("verbosity", "none");
+  // MueLu times its factories only if it would also print them
+  list.set("verbosity", timers ? "medium" : "none");
+  if (timers)
+    MueLu::VerboseObject::SetMueLuOStream(
+      Teuchos::fancyOStream(Teuchos::rcp(new Teuchos::oblackholestream())));
   list.set("number of equations", dim);
+  if (deterministic)
+    list.set("aggregation: deterministic", true);
 
   Teuchos::RCP<MultiVector> nullspace =
     Teuchos::rcp(new MultiVector(matrix.trilinos_rcp()->getDomainMap(), modes.size()));
