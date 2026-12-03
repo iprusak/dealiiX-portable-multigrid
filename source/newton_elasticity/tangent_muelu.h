@@ -77,6 +77,15 @@ public:
   // smoothers and the prolongator smoothing (0: MueLu's default, 10)
   unsigned int eigenvalue_iterations = 0;
 
+  // diagnostic, one rank: at each rebuild print the largest eigenvalue of
+  // M^-1 A for M = the diagonal and M = the dim x dim blocks of the nodes
+  // (power iteration on the host)
+  bool block_diagonal_diagnostic = false;
+
+  // further MueLu parameters, set after those of rebuild(): "name=value" or
+  // "sublist>name=value"; value: true, false, an integer, a number or a string
+  std::vector<std::string> extra_parameters;
+
   // the tangent at u as a matrix (level_operator: the matrix-free tangent,
   // linearized at u, for probe and check) and the hierarchy
   void
@@ -413,6 +422,79 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
         }
     }
   t_assemble += timer.wall_time();
+
+  if (block_diagonal_diagnostic)
+    {
+      AssertThrow(Utilities::MPI::n_mpi_processes(comm) == 1,
+                  ExcMessage("The block diagonal diagnostic runs on one rank."));
+      const auto  &crs     = matrix.trilinos_matrix();
+      const auto   local   = crs.getLocalMatrixHost();
+      const auto   row_map = crs.getRowMap();
+      const auto   col_map = crs.getColMap();
+      const size_t n       = local.numRows();
+      // inverse diagonal and inverse nodal blocks; DoFs dim k .. dim k + dim - 1
+      // belong to node k
+      std::vector<double>                 inverse_diagonal(n, 1.);
+      std::vector<Tensor<2, dim, double>> block(n / dim);
+      for (size_t i = 0; i < n; ++i)
+        {
+          const auto gi = row_map->getGlobalElement(i);
+          for (auto k = local.graph.row_map(i); k < local.graph.row_map(i + 1); ++k)
+            {
+              const auto gj = col_map->getGlobalElement(local.graph.entries(k));
+              if (gi == gj)
+                inverse_diagonal[i] = 1. / local.values(k);
+              if (gi / dim == gj / dim)
+                block[gi / dim][gi % dim][gj % dim] = local.values(k);
+            }
+        }
+      for (auto &b : block)
+        b = invert(b);
+
+      const auto largest_eigenvalue = [&](const bool blocks)
+      {
+        std::vector<double> x(n), y(n);
+        for (size_t i = 0; i < n; ++i)
+          x[i] = 1. + 0.5 * std::sin(0.37 * static_cast<double>(i));
+        double lambda = 0.;
+        for (unsigned int it = 0; it < 300; ++it)
+          {
+            double norm_x = 0.;
+            for (size_t i = 0; i < n; ++i)
+              {
+                double sum = 0.;
+                for (auto k = local.graph.row_map(i); k < local.graph.row_map(i + 1); ++k)
+                  sum += local.values(k) * x[local.graph.entries(k)];
+                y[i] = sum;
+                norm_x += x[i] * x[i];
+              }
+            // local row i = global row i on one rank
+            double norm_y = 0.;
+            if (blocks)
+              for (size_t node = 0; node < n / dim; ++node)
+                {
+                  Tensor<1, dim, double> r;
+                  for (unsigned int d = 0; d < dim; ++d)
+                    r[d] = y[dim * node + d];
+                  const Tensor<1, dim, double> z = block[node] * r;
+                  for (unsigned int d = 0; d < dim; ++d)
+                    y[dim * node + d] = z[d];
+                }
+            else
+              for (size_t i = 0; i < n; ++i)
+                y[i] *= inverse_diagonal[i];
+            for (size_t i = 0; i < n; ++i)
+              norm_y += y[i] * y[i];
+            lambda = std::sqrt(norm_y / norm_x);
+            for (size_t i = 0; i < n; ++i)
+              x[i] = y[i] / std::sqrt(norm_y);
+          }
+        return lambda;
+      };
+      std::cout << "  AMG matrix (degree 1): largest eigenvalue with the diagonal "
+                << largest_eigenvalue(false) << ", with the nodal blocks "
+                << largest_eigenvalue(true) << std::endl;
+    }
   auto timing = std::make_unique<SolverTimings::Scope>("update: AMG setup");
   timer.restart();
 
@@ -439,6 +521,30 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
       const int n = eigenvalue_iterations;
       list.sublist("smoother: params").set("chebyshev: eigenvalue max iterations", n);
       list.set("sa: eigenvalue estimate num iterations", n);
+    }
+  for (const std::string &parameter : extra_parameters)
+    {
+      const auto equals = parameter.rfind('=');
+      AssertThrow(equals != std::string::npos,
+                  ExcMessage("MueLu parameter without '=': " + parameter));
+      std::string             name   = parameter.substr(0, equals);
+      const std::string       value  = parameter.substr(equals + 1);
+      Teuchos::ParameterList *target = &list;
+      const auto              split  = name.find('>');
+      if (split != std::string::npos)
+        {
+          target = &list.sublist(name.substr(0, split));
+          name   = name.substr(split + 1);
+        }
+      char *end = nullptr;
+      if (value == "true" || value == "false")
+        target->set(name, value == "true");
+      else if (std::strtol(value.c_str(), &end, 10), *end == '\0')
+        target->set(name, static_cast<int>(std::strtol(value.c_str(), nullptr, 10)));
+      else if (std::strtod(value.c_str(), &end), *end == '\0')
+        target->set(name, std::strtod(value.c_str(), nullptr));
+      else
+        target->set(name, value);
     }
 
   Teuchos::RCP<MultiVector> nullspace =

@@ -67,6 +67,8 @@
 // after the last rebuild (e.g. 1.3); solves over less than 3 digits do not
 // count. --amg-timers prints MueLu's own timers of the setup at the end.
 // --amg-deterministic asks MueLu for its deterministic aggregation.
+// --nodal-block-smoother: Chebyshev smoothing with the inverse dim x dim
+// blocks of the nodes in place of the inverse diagonal (experiment).
 // --amg-eig-iterations=N sets the power iterations of MueLu's eigenvalue
 // estimates (default 30; with MueLu's own 10, N = 0, some hierarchies come
 // out clearly worse on the GPU). --smoother-eigenvalues prints with each solve the largest
@@ -170,9 +172,15 @@ struct Options
   bool           amg_timers        = false;
   bool           amg_deterministic = false;
   bool           smoother_eigenvalues = false;
+  bool                     nodal_block_smoother    = false;
+  unsigned int             smoother_eig_iterations = 15;
+  double                   smoothing_range         = 15.;
+  bool                     amg_block_diagnostic    = false;
+  std::vector<std::string> amg_parameters;
   unsigned int   amg_eig_iterations   = 30;
   std::string    amg_assembly     = "host";
   bool           macroscopic      = false;
+  bool                     macroscopic_host     = false;
   unsigned int   smoothing_degree = 5;
 };
 
@@ -314,7 +322,12 @@ run(const Options &options, const Material &material, const std::string &materia
       pmg->set_coarse_timers(options.amg_timers);
       pmg->set_coarse_deterministic(options.amg_deterministic);
       pmg->set_coarse_eigenvalue_iterations(options.amg_eig_iterations);
+      pmg->set_coarse_block_diagnostic(options.amg_block_diagnostic);
+      pmg->set_coarse_parameters(options.amg_parameters);
       pmg->report_smoother_eigenvalues = options.smoother_eigenvalues;
+      pmg->nodal_block_smoother           = options.nodal_block_smoother;
+      pmg->smoother_eigenvalue_iterations = options.smoother_eig_iterations;
+      pmg->smoothing_range                = options.smoothing_range;
       pcout << "p-multigrid: degrees";
       for (unsigned int l = pmg->n_levels(); l-- > 0;)
         pcout << " " << pmg->degree(l);
@@ -479,42 +492,51 @@ run(const Options &options, const Material &material, const std::string &materia
   // alveolar_hex application)
   const auto print_macroscopic = [&](const double load)
   {
-    LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
-    rw.import_elements(u, VectorOperation::insert);
-    LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> u_host(locally_owned_dofs,
-                                                                         locally_relevant_dofs,
-                                                                         comm);
-    u_host.import_elements(rw, VectorOperation::insert);
-    constraints.distribute(u_host);
-    u_host.update_ghost_values();
-
-    const QGauss<dim> quadrature(degree + 1);
-    FEValues<dim>     fe_values(mapping, fe, quadrature, update_gradients | update_JxW_values);
-    const FEValuesExtractors::Vector    displacement(0);
-    std::vector<Tensor<2, dim, Number>> grad_u(quadrature.size());
-
-    // P (row-major), reference volume, current volume
+    // the integrals of P (row-major), 1 (reference volume) and det(F)
+    // (current volume): on the device, or (--macroscopic-host) by FEValues
     std::vector<double> sums(dim * dim + 2, 0.);
-    for (const auto &cell : dof_handler.active_cell_iterators())
-      if (cell->is_locally_owned())
-        {
-          fe_values.reinit(cell);
-          fe_values[displacement].get_function_gradients(u_host, grad_u);
-          for (const unsigned int q : fe_values.quadrature_point_indices())
+    if (options.macroscopic_host)
+      {
+        LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+        rw.import_elements(u, VectorOperation::insert);
+        LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> u_host(locally_owned_dofs,
+                                                                             locally_relevant_dofs,
+                                                                             comm);
+        u_host.import_elements(rw, VectorOperation::insert);
+        constraints.distribute(u_host);
+        u_host.update_ghost_values();
+
+        const QGauss<dim> quadrature(degree + 1);
+        FEValues<dim>     fe_values(mapping, fe, quadrature, update_gradients | update_JxW_values);
+        const FEValuesExtractors::Vector    displacement(0);
+        std::vector<Tensor<2, dim, Number>> grad_u(quadrature.size());
+
+        for (const auto &cell : dof_handler.active_cell_iterators())
+          if (cell->is_locally_owned())
             {
-              const Tensor<2, dim, Number> P = material.stress(grad_u[q]);
-              Tensor<2, dim, Number>       F = grad_u[q];
-              for (unsigned int d = 0; d < dim; ++d)
+              fe_values.reinit(cell);
+              fe_values[displacement].get_function_gradients(u_host, grad_u);
+              for (const unsigned int q : fe_values.quadrature_point_indices())
                 {
-                  F[d][d] += 1.;
-                  for (unsigned int e = 0; e < dim; ++e)
-                    sums[d * dim + e] += P[d][e] * fe_values.JxW(q);
+                  const Tensor<2, dim, Number> P = material.stress(grad_u[q]);
+                  Tensor<2, dim, Number>       F = grad_u[q];
+                  for (unsigned int d = 0; d < dim; ++d)
+                    {
+                      F[d][d] += 1.;
+                      for (unsigned int e = 0; e < dim; ++e)
+                        sums[d * dim + e] += P[d][e] * fe_values.JxW(q);
+                    }
+                  sums[dim * dim] += fe_values.JxW(q);
+                  sums[dim * dim + 1] += determinant(F) * fe_values.JxW(q);
                 }
-              sums[dim * dim] += fe_values.JxW(q);
-              sums[dim * dim + 1] += determinant(F) * fe_values.JxW(q);
             }
-        }
-    Utilities::MPI::sum(sums, comm, sums);
+        Utilities::MPI::sum(sums, comm, sums);
+      }
+    else
+      {
+        const auto integrals = op.integrate_stress(u);
+        sums.assign(integrals.begin(), integrals.end());
+      }
 
     double box_volume = 1.;
     for (unsigned int d = 0; d < dim; ++d)
@@ -971,6 +993,21 @@ main(int argc, char *argv[])
         options.amg_deterministic = true;
       else if (a.rfind("--amg-eig-iterations=", 0) == 0)
         options.amg_eig_iterations = std::stoi(a.substr(21));
+      else if (a == "--amg-block-diagnostic")
+        options.amg_block_diagnostic = true;
+      else if (a == "--nodal-block-smoother")
+        options.nodal_block_smoother = true;
+      else if (a.rfind("--smoother-eig-iterations=", 0) == 0)
+        options.smoother_eig_iterations = std::stoi(a.substr(26));
+      else if (a.rfind("--smoothing-range=", 0) == 0)
+        options.smoothing_range = std::stod(a.substr(18));
+      else if (a.rfind("--amg-param=", 0) == 0)
+        options.amg_parameters.push_back(a.substr(12));
+      else if (a == "--macroscopic-host")
+        {
+          options.macroscopic      = true;
+          options.macroscopic_host = true;
+        }
       else if (a == "--smoother-eigenvalues")
         options.smoother_eigenvalues = true;
       else if (a.rfind("--amg-assembly=", 0) == 0)

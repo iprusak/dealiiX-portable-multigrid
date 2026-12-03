@@ -219,6 +219,12 @@ namespace Portable
     void
     evaluate_residual(VectorType &residual, const VectorType &u) const;
 
+    // the integrals over the domain of P = material.stress(grad u)
+    // (row-major, dim * dim numbers), of 1 and of det(F), summed over the
+    // ranks: for volume averages such as the macroscopic stress
+    std::array<double, dim * dim + 2>
+    integrate_stress(const VectorType &u) const;
+
     void
     evaluate_residual_fused(VectorType &residual, const VectorType &u) const;
 
@@ -245,6 +251,15 @@ namespace Portable
     // as compute_linearized_diagonal_dealii()
     void
     compute_linearized_diagonal(VectorType &diagonal, const VectorType &u) const;
+
+    // column `column` of the dim x dim blocks of the nodes of the operator
+    // linearized at u: the entry ((i, c), (i, column)) at the DoF (i, c);
+    // constrained DoFs are left to the caller. Only where
+    // compute_linearized_diagonal() uses its kernel (no hanging nodes).
+    void
+    compute_linearized_block_diagonal_column(VectorType        &entries,
+                                             const VectorType  &u,
+                                             const unsigned int column) const;
 
     // the same with MatrixFreeTools::compute_diagonal(); level 0: from the
     // data of its base material, stored for this call
@@ -351,7 +366,9 @@ namespace Portable
                                const VectorType &u) const;
 
     void
-    linearized_diagonal_kernel(VectorType &diagonal, const VectorType &u) const;
+    linearized_diagonal_kernel(VectorType       &diagonal,
+                               const VectorType &u,
+                               const int         column = -1) const;
 
     // owned + ghost entries, what a DeviceVector over vec.get_values() spans
     static unsigned int
@@ -582,6 +599,47 @@ namespace Portable
                                                                 n_dof_handler,
                                                                 colored_data),
                          apply_kernel);
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  std::array<double, dim * dim + 2>
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::integrate_stress(
+    const VectorType &u) const
+  {
+    using LocalOperator           = LocalElasticityStressSumOperator<dim,
+                                                           fe_degree,
+                                                           n_q_points_1d,
+                                                           number,
+                                                           Material,
+                                                           BatchedFEEvaluation>;
+    constexpr unsigned int n_sums = LocalOperator::n_sums;
+
+    const std::size_t                     n_cells = n_q_points_total / LocalOperator::n_q_points;
+    const typename LocalOperator::SumView sums("ElasticityOperator stress sums", n_cells);
+
+    // the cell loop wants a destination
+    VectorType unused;
+    initialize_dof_vector(unused);
+    Copy::Portable::internal::batched::cell_loop(
+      matrix_free, with_shape_data(LocalOperator(material, sums)), u, unused, requested_batch_size);
+    Kokkos::fence();
+
+    std::array<double, n_sums> result;
+    for (unsigned int k = 0; k < n_sums; ++k)
+      {
+        double sum = 0.;
+        Kokkos::parallel_reduce(
+          "ElasticityOperator stress sum",
+          Kokkos::RangePolicy<MemorySpace::Default::kokkos_space::execution_space>(0, n_cells),
+          KOKKOS_LAMBDA(const std::size_t cell, double &local) { local += sums(cell, k); },
+          sum);
+        result[k] = sum;
+      }
+    for (double &value : result)
+      value = Utilities::MPI::sum(value, matrix_free.get_dof_handler().get_mpi_communicator());
+    return result;
   }
 
 
@@ -1000,6 +1058,23 @@ namespace Portable
   template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
   void
   ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::
+    compute_linearized_block_diagonal_column(VectorType        &entries,
+                                             const VectorType  &u,
+                                             const unsigned int column) const
+  {
+    using ElementType = ::dealii::internal::MatrixFreeFunctions::ElementType;
+    AssertThrow(!has_hanging_nodes && colored_graph.size() > 0 &&
+                  matrix_free.get_data(0).element_type >= ElementType::tensor_symmetric,
+                ExcNotImplemented());
+    AssertIndexRange(column, dim);
+    linearized_diagonal_kernel(entries, u, column);
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  void
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::
     compute_linearized_diagonal_dealii(VectorType &diagonal, const VectorType &u) const
   {
     initialize_dof_vector(diagonal);
@@ -1061,7 +1136,8 @@ namespace Portable
   void
   ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::linearized_diagonal_kernel(
     VectorType       &diagonal,
-    const VectorType &u) const
+    const VectorType &u,
+    const int         column) const
   {
     namespace batched = Copy::Portable::internal::batched;
     using LocalOperator =
@@ -1099,7 +1175,10 @@ namespace Portable
         while (batch_size > 1 && Kernel::shmem_size(colored_data, batch_size) > scratch_size_max)
           --batch_size;
 
-        const Kernel kernel{LocalOperator(material, linearization_data, u_device), colored_data, batch_size, dst_device};
+        const Kernel kernel{LocalOperator(material, linearization_data, u_device, column),
+                            colored_data,
+                            batch_size,
+                            dst_device};
 
         auto policy = batched::make_team_policy<dim, number>(
           exec, kernel, LocalOperator::n_q_points, batch_size, Kernel::n_dof_handler, colored_data);
@@ -1115,7 +1194,8 @@ namespace Portable
     if (linearization_from_solution && !u_has_ghosts)
       u.zero_out_ghost_values();
 
-    matrix_free.set_constrained_values(number(1.), diagonal);
+    if (column < 0)
+      matrix_free.set_constrained_values(number(1.), diagonal);
   }
 
 

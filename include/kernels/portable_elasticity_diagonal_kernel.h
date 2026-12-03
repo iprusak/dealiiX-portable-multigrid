@@ -112,6 +112,9 @@ namespace Portable
   // its values, dof handler 1 (set up for the same DoFHandler) the
   // off-diagonal pairs in its gradients, after the gradients of u at level 0
   // (from_solution); the two scratch pads are the temporary arrays.
+  // column >= 0: in place of the diagonal, column `column` of the dim x dim
+  // blocks of the nodes, i.e. the entries ((i, c), (i, column)) at (i, c):
+  // C^c[j][l] = JxW (dP(e_column x g_j) g_l)_c.
   template <int dim,
             int fe_degree,
             int n_q_points_1d,
@@ -132,10 +135,12 @@ namespace Portable
     DEAL_II_HOST_DEVICE
     LocalElasticityDiagonalOperator(const Material             &material,
                                     const StoredData           &stored,
-                                    const DeviceVector<Number> &u)
+                                    const DeviceVector<Number> &u,
+                                    const int                   column = -1)
       : material(material)
       , stored(stored)
       , u(u)
+      , column(column)
     {}
 
     DEAL_II_HOST_DEVICE void
@@ -193,24 +198,48 @@ namespace Portable
 
           // C[c][j][l]
           Number C[dim][dim][dim];
-          for (unsigned int c = 0; c < dim; ++c)
-            for (unsigned int j = 0; j < dim; ++j)
-              {
-                Tensor<2, dim, Number> G;
-                for (unsigned int d = 0; d < dim; ++d)
-                  G[c][d] = inv_jac[j][d];
-
-                const Tensor<2, dim, Number> dP =
-                  PointLinearization::linearized_stress(material, prepared, G);
-
-                for (unsigned int l = 0; l < dim; ++l)
+          if (column < 0)
+            {
+              for (unsigned int c = 0; c < dim; ++c)
+                for (unsigned int j = 0; j < dim; ++j)
                   {
-                    Number sum = 0.;
+                    Tensor<2, dim, Number> G;
                     for (unsigned int d = 0; d < dim; ++d)
-                      sum += dP[c][d] * inv_jac[l][d];
-                    C[c][j][l] = JxW * sum;
+                      G[c][d] = inv_jac[j][d];
+
+                    const Tensor<2, dim, Number> dP =
+                      PointLinearization::linearized_stress(material, prepared, G);
+
+                    for (unsigned int l = 0; l < dim; ++l)
+                      {
+                        Number sum = 0.;
+                        for (unsigned int d = 0; d < dim; ++d)
+                          sum += dP[c][d] * inv_jac[l][d];
+                        C[c][j][l] = JxW * sum;
+                      }
                   }
-              }
+            }
+          else
+            {
+              for (unsigned int j = 0; j < dim; ++j)
+                {
+                  Tensor<2, dim, Number> G;
+                  for (unsigned int d = 0; d < dim; ++d)
+                    G[column][d] = inv_jac[j][d];
+
+                  const Tensor<2, dim, Number> dP =
+                    PointLinearization::linearized_stress(material, prepared, G);
+
+                  for (unsigned int c = 0; c < dim; ++c)
+                    for (unsigned int l = 0; l < dim; ++l)
+                      {
+                        Number sum = 0.;
+                        for (unsigned int d = 0; d < dim; ++d)
+                          sum += dP[c][d] * inv_jac[l][d];
+                        C[c][j][l] = JxW * sum;
+                      }
+                }
+            }
 
           for (unsigned int c = 0; c < dim; ++c)
             for (unsigned int m = 0; m < dim; ++m)
@@ -324,6 +353,7 @@ namespace Portable
     Material             material;
     StoredData           stored;
     DeviceVector<Number> u;
+    int                  column;
   };
 
 

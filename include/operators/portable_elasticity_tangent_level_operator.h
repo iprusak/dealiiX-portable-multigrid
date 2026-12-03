@@ -17,6 +17,7 @@
 
 #include "base/portable_laplace_operator_base.h"
 #include "operators/portable_elasticity_operator.h"
+#include "operators/portable_nodal_block_jacobi.h"
 
 DEAL_II_NAMESPACE_OPEN
 
@@ -76,6 +77,12 @@ namespace Portable
     std::shared_ptr<DiagonalMatrix<VectorType>>
     get_matrix_diagonal_inverse() const override;
 
+    // the inverses of the dim x dim blocks of the nodes of the operator at
+    // the last linearize(), in place of the inverse diagonal; constrained and
+    // prescribed DoFs with a unit row and column
+    std::shared_ptr<NodalBlockJacobi<dim, number>>
+    compute_nodal_block_jacobi();
+
     types::global_dof_index
     m() const override;
 
@@ -105,6 +112,10 @@ namespace Portable
     mutable VectorType tmp;
 
     std::shared_ptr<DiagonalMatrix<VectorType>> inverse_diagonal_entries;
+
+    std::shared_ptr<NodalBlockJacobi<dim, number>> block_jacobi;
+    std::array<VectorType, dim>                    block_columns;
+    VectorType                                     block_free;
   };
 
 
@@ -282,6 +293,30 @@ namespace Portable
         0, diagonal.locally_owned_size()),
       KOKKOS_LAMBDA(const int i) { raw_diagonal[i] = 1. / raw_diagonal[i]; });
     Kokkos::fence();
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material>
+  std::shared_ptr<NodalBlockJacobi<dim, number>>
+  ElasticityTangentLevelOperator<dim, fe_degree, number, Material>::compute_nodal_block_jacobi()
+  {
+    Assert(linearization_point != nullptr,
+           ExcMessage("compute_nodal_block_jacobi() needs linearize() first"));
+    if (!block_jacobi)
+      {
+        block_jacobi = std::make_shared<NodalBlockJacobi<dim, number>>();
+        block_jacobi->reinit(op.get_dof_handler());
+        op.initialize_dof_vector(block_free);
+        block_free = 1.;
+        op.get_matrix_free().set_constrained_values(number(0.), block_free);
+        if (has_prescribed)
+          block_free.scale(free_mask);
+      }
+    for (unsigned int c = 0; c < dim; ++c)
+      op.compute_linearized_block_diagonal_column(block_columns[c], *linearization_point, c);
+    block_jacobi->set_blocks(block_columns, block_free);
+    return block_jacobi;
   }
 
 

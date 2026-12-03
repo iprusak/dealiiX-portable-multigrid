@@ -48,6 +48,8 @@ public:
   using VectorType      = LinearAlgebra::distributed::Vector<Number, MemorySpace::Default>;
   using LevelMatrixType = Portable::LaplaceOperatorBase<dim, VectorType>;
   using SmootherType    = PreconditionChebyshev<LevelMatrixType, VectorType>;
+  using BlockJacobiType   = Portable::NodalBlockJacobi<dim, Number>;
+  using BlockSmootherType = PreconditionChebyshev<LevelMatrixType, VectorType, BlockJacobiType>;
 
   // the constraints and the prescribed DoFs of a level, those on the locally
   // owned cells
@@ -90,10 +92,28 @@ public:
   void
   set_coarse_eigenvalue_iterations(const unsigned int n);
 
+  // TangentMueLu::block_diagonal_diagnostic
+  void
+  set_coarse_block_diagnostic(const bool on);
+
+  // TangentMueLu::extra_parameters
+  void
+  set_coarse_parameters(const std::vector<std::string> &parameters);
+
   // estimate the eigenvalues of the smoothers in update() instead of in
   // their first application, and keep the largest one per level (0: no
   // smoother on that level)
   bool                report_smoother_eigenvalues = false;
+
+  // Chebyshev smoothing with the inverse dim x dim blocks of the nodes in
+  // place of the inverse diagonal
+  bool nodal_block_smoother = false;
+
+  // CG iterations of the eigenvalue estimate of the Chebyshev smoothers
+  unsigned int smoother_eigenvalue_iterations = 15;
+
+  // the Chebyshev smoothers damp the eigenvalues in [max / range, max]
+  double              smoothing_range = 15.;
   std::vector<double> smoother_max_eigenvalue;
 
   void
@@ -134,6 +154,7 @@ private:
     std::unique_ptr<LevelMatrixType>                       owned_matrix;
     LevelMatrixType                                       *matrix = nullptr;
     std::function<void(const VectorType &)>                linearize;
+    std::function<std::shared_ptr<BlockJacobiType>()>      block_jacobi;
     std::unique_ptr<Portable::MGTransferBase<dim, Number>> transfer; // to the next finer
     VectorType                                             state;
   };
@@ -154,7 +175,9 @@ private:
   const double       coarse_tolerance;
   const CoarseSolver coarse_solver;
 
-  std::vector<SmootherType> smoothers;
+  std::vector<SmootherType>      smoothers;
+  std::vector<BlockSmootherType> block_smoothers;
+  bool                           block_asymmetry_printed = false;
 
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
   std::unique_ptr<TangentMueLu<dim, Number, Material>> coarse_amg;
@@ -190,6 +213,8 @@ TangentPMG<dim, Number, Material>::TangentPMG(
   fine_level.constraints->copy_from(fine_constraints);
   fine_level.prescribed = fine_prescribed;
   fine_level.matrix     = &fine;
+  auto *fine_ptr          = &fine;
+  fine_level.block_jacobi = [fine_ptr]() { return fine_ptr->compute_nodal_block_jacobi(); };
   levels.push_back(std::move(fine_level));
 
   const unsigned int n = levels.size();
@@ -288,6 +313,34 @@ TangentPMG<dim, Number, Material>::set_coarse_eigenvalue_iterations(const unsign
 
 template <int dim, typename Number, typename Material>
 void
+TangentPMG<dim, Number, Material>::set_coarse_block_diagnostic(const bool on)
+{
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+  if (coarse_amg)
+    coarse_amg->block_diagonal_diagnostic = on;
+#else
+  (void)on;
+#endif
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentPMG<dim, Number, Material>::set_coarse_parameters(const std::vector<std::string> &parameters)
+{
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+  if (coarse_amg)
+    coarse_amg->extra_parameters = parameters;
+#else
+  (void)parameters;
+#endif
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
 TangentPMG<dim, Number, Material>::print_coarse_timers(std::ostream &out)
 {
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
@@ -372,6 +425,7 @@ TangentPMG<dim, Number, Material>::add_coarser_levels(const Triangulation<dim> &
                                                  level.prescribed);
       CoarseOperator *op_ptr = op.get();
       level.linearize        = [op_ptr](const VectorType &u) { op_ptr->linearize(u); };
+      level.block_jacobi     = [op_ptr]() { return op_ptr->compute_nodal_block_jacobi(); };
       level.matrix           = op.get();
       level.owned_matrix     = std::move(op);
       level.transfer =
@@ -409,10 +463,36 @@ TangentPMG<dim, Number, Material>::update(const VectorType &u_fine, const bool r
       if (l == 0)
         continue;
       const SolverTimings::Scope timing("update: smoother initialize");
+      if (nodal_block_smoother)
+        {
+          typename BlockSmootherType::AdditionalData data;
+          data.smoothing_range     = smoothing_range;
+          data.degree              = smoothing_degree;
+          data.eig_cg_n_iterations = smoother_eigenvalue_iterations;
+          data.preconditioner      = levels[l].block_jacobi();
+          if (report_smoother_eigenvalues && !block_asymmetry_printed)
+            {
+              block_asymmetry_printed = true;
+              std::cout << "  nodal blocks, degree " << levels[l].degree
+                        << ": largest relative asymmetry " << data.preconditioner->max_asymmetry
+                        << ", largest off-diagonal entry relative to the diagonal "
+                        << data.preconditioner->max_off_diagonal << std::endl;
+            }
+          data.constraints.copy_from(*levels[l].transfer_constraints);
+          block_smoothers.resize(n);
+          block_smoothers[l].initialize(*levels[l].matrix, data);
+          if (report_smoother_eigenvalues)
+            {
+              smoother_max_eigenvalue.resize(n, 0.);
+              smoother_max_eigenvalue[l] =
+                block_smoothers[l].estimate_eigenvalues(defect[l]).max_eigenvalue_estimate;
+            }
+          continue;
+        }
       typename SmootherType::AdditionalData data;
-      data.smoothing_range     = 15.;
+      data.smoothing_range     = smoothing_range;
       data.degree              = smoothing_degree;
-      data.eig_cg_n_iterations = 15;
+      data.eig_cg_n_iterations = smoother_eigenvalue_iterations;
       data.preconditioner      = levels[l].matrix->get_matrix_diagonal_inverse();
       data.constraints.copy_from(*levels[l].transfer_constraints);
       smoothers[l].initialize(*levels[l].matrix, data);
@@ -474,7 +554,10 @@ TangentPMG<dim, Number, Material>::v_cycle(const unsigned int level) const
 
   {
     const SolverTimings::Scope timing("CG: preconditioner: smoother");
-    smoothers[level].vmult(solution[level], defect[level]);
+    if (nodal_block_smoother)
+      block_smoothers[level].vmult(solution[level], defect[level]);
+    else
+      smoothers[level].vmult(solution[level], defect[level]);
   }
   {
     const SolverTimings::Scope timing("CG: preconditioner: level residual");
@@ -495,7 +578,10 @@ TangentPMG<dim, Number, Material>::v_cycle(const unsigned int level) const
   }
   {
     const SolverTimings::Scope timing("CG: preconditioner: smoother");
-    smoothers[level].step(solution[level], defect[level]);
+    if (nodal_block_smoother)
+      block_smoothers[level].step(solution[level], defect[level]);
+    else
+      smoothers[level].step(solution[level], defect[level]);
   }
 }
 
