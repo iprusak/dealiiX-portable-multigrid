@@ -67,6 +67,8 @@
 // after the last rebuild (e.g. 1.3); solves over less than 3 digits do not
 // count. --amg-timers prints MueLu's own timers of the setup at the end.
 // --amg-deterministic asks MueLu for its deterministic aggregation.
+// --smoother-eigenvalues prints with each solve the largest eigenvalue the
+// Chebyshev smoothers estimated, finest level first.
 //
 // E.g. with alveolar_hex_small.msh (not in this repository), 55200 hexes of
 // an idealized alveolar (Kelvin foam) geometry in [0, 1]^3:
@@ -165,6 +167,7 @@ struct Options
   double         amg_adaptive      = 0.;
   bool           amg_timers        = false;
   bool           amg_deterministic = false;
+  bool           smoother_eigenvalues = false;
   std::string    amg_assembly     = "host";
   bool           macroscopic      = false;
   unsigned int   smoothing_degree = 5;
@@ -303,6 +306,7 @@ run(const Options &options, const Material &material, const std::string &materia
       pmg->set_coarse_assembly(options.amg_assembly);
       pmg->set_coarse_timers(options.amg_timers);
       pmg->set_coarse_deterministic(options.amg_deterministic);
+      pmg->report_smoother_eigenvalues = options.smoother_eigenvalues;
       pcout << "p-multigrid: degrees";
       for (unsigned int l = pmg->n_levels(); l-- > 0;)
         pcout << " " << pmg->degree(l);
@@ -662,6 +666,13 @@ run(const Options &options, const Material &material, const std::string &materia
           if (pmg)
             {
               pcout << " (coarse CG " << pmg->n_coarse_iterations << ")";
+              if (options.smoother_eigenvalues)
+                {
+                  pcout << " (smoother lambda_max";
+                  for (unsigned int l = pmg->smoother_max_eigenvalue.size(); l-- > 1;)
+                    pcout << " " << std::setprecision(8) << pmg->smoother_max_eigenvalue[l];
+                  pcout << ")" << std::setprecision(6);
+                }
               n_coarse_total += pmg->n_coarse_iterations;
             }
           pcout << std::endl;
@@ -890,6 +901,8 @@ main(int argc, char *argv[])
         options.amg_timers = true;
       else if (a == "--amg-deterministic")
         options.amg_deterministic = true;
+      else if (a == "--smoother-eigenvalues")
+        options.smoother_eigenvalues = true;
       else if (a.rfind("--amg-assembly=", 0) == 0)
         options.amg_assembly = a.substr(15);
       else if (a.rfind("--coarse-tol=", 0) == 0)
@@ -927,7 +940,7 @@ main(int argc, char *argv[])
                 << " [--youngs=E] [--newton-rel=tol] [--newton-abs=tol] [--cg-abs=tol]"
                 << " [--first-step=f] [--extrapolate]"
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
-                << " [--amg-deterministic] [--coarse-tol=tol]"
+                << " [--amg-deterministic] [--smoother-eigenvalues] [--coarse-tol=tol]"
                 << " [--smoothing-degree=k] [--macroscopic]" << std::endl;
     return 1;
   };

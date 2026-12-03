@@ -86,6 +86,12 @@ public:
   void
   set_coarse_deterministic(const bool deterministic);
 
+  // estimate the eigenvalues of the smoothers in update() instead of in
+  // their first application, and keep the largest one per level (0: no
+  // smoother on that level)
+  bool                report_smoother_eigenvalues = false;
+  std::vector<double> smoother_max_eigenvalue;
+
   void
   vmult(VectorType &dst, const VectorType &src) const;
 
@@ -392,6 +398,12 @@ TangentPMG<dim, Number, Material>::update(const VectorType &u_fine, const bool r
       data.preconditioner      = levels[l].matrix->get_matrix_diagonal_inverse();
       data.constraints.copy_from(*levels[l].transfer_constraints);
       smoothers[l].initialize(*levels[l].matrix, data);
+      if (report_smoother_eigenvalues)
+        {
+          smoother_max_eigenvalue.resize(n, 0.);
+          smoother_max_eigenvalue[l] =
+            smoothers[l].estimate_eigenvalues(defect[l]).max_eigenvalue_estimate;
+        }
     }
 }
 
