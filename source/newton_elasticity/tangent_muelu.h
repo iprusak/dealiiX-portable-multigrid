@@ -268,35 +268,65 @@ TangentMueLu<dim, Number, Material>::setup_probing()
   for (unsigned int r = 0; r < n; ++r)
     row_of_dof[dof_of_row[r]] = r;
 
-  // greedy: two DoFs with a common row get different colors (the pattern is
-  // symmetric: the rows of column j are the columns of row j)
-  const unsigned int        none = numbers::invalid_unsigned_int;
-  std::vector<unsigned int> color(n, none);
-  std::vector<unsigned int> taken_by;
-  n_colors = 0;
-  for (unsigned int dof = 0; dof < n; ++dof)
+  // The nodes are colored in place of the DoFs: node k has the DoFs dim k ..
+  // dim k + dim - 1 (as MueLu assumes with "number of equations"), and its
+  // neighbors are the nodes of the columns of all its rows (constrained DoFs
+  // have a row of their own). Two nodes with a common neighbor get different
+  // colors (greedy; the pattern is symmetric), and the DoF (k, c) the color
+  // dim color(k) + c. This visits (neighbors per node)^2 nodes per node,
+  // dim^2 times fewer entries than a coloring of the DoFs.
+  AssertThrow(n % dim == 0, ExcInternalError());
+  const unsigned int        n_nodes = n / dim;
+  const unsigned int        none    = numbers::invalid_unsigned_int;
+  std::vector<unsigned int> node_begin(n_nodes + 1, 0), node_neighbors, seen_by(n_nodes, none);
+  node_neighbors.reserve(n_nz / (dim * dim));
+  for (unsigned int node = 0; node < n_nodes; ++node)
     {
-      const unsigned int row_j = row_of_dof[dof];
-      for (auto k = row_ptr(row_j); k < row_ptr(row_j + 1); ++k)
+      for (unsigned int c = 0; c < dim; ++c)
         {
-          const unsigned int r = row_of_dof[dof_of_column[columns(k)]];
-          for (auto l = row_ptr(r); l < row_ptr(r + 1); ++l)
+          const unsigned int row = row_of_dof[dim * node + c];
+          for (auto k = row_ptr(row); k < row_ptr(row + 1); ++k)
             {
-              const unsigned int c = color[dof_of_column[columns(l)]];
+              const unsigned int neighbor = dof_of_column[columns(k)] / dim;
+              if (seen_by[neighbor] != node)
+                {
+                  seen_by[neighbor] = node;
+                  node_neighbors.push_back(neighbor);
+                }
+            }
+        }
+      node_begin[node + 1] = node_neighbors.size();
+    }
+
+  std::vector<unsigned int> node_color(n_nodes, none);
+  std::vector<unsigned int> taken_by;
+  unsigned int              n_node_colors = 0;
+  for (unsigned int node = 0; node < n_nodes; ++node)
+    {
+      for (unsigned int k = node_begin[node]; k < node_begin[node + 1]; ++k)
+        {
+          const unsigned int neighbor = node_neighbors[k];
+          for (unsigned int l = node_begin[neighbor]; l < node_begin[neighbor + 1]; ++l)
+            {
+              const unsigned int c = node_color[node_neighbors[l]];
               if (c != none)
-                taken_by[c] = dof;
+                taken_by[c] = node;
             }
         }
       unsigned int c = 0;
-      while (c < n_colors && taken_by[c] == dof)
+      while (c < n_node_colors && taken_by[c] == node)
         ++c;
-      if (c == n_colors)
+      if (c == n_node_colors)
         {
-          ++n_colors;
+          ++n_node_colors;
           taken_by.push_back(none);
         }
-      color[dof] = c;
+      node_color[node] = c;
     }
+  n_colors = dim * n_node_colors;
+  std::vector<unsigned int> color(n);
+  for (unsigned int dof = 0; dof < n; ++dof)
+    color[dof] = dim * node_color[dof / dim] + dof % dim;
 
   // entries by the color of their column
   color_begin.assign(n_colors + 1, 0);
