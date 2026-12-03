@@ -36,12 +36,45 @@
 #  include <Teuchos_TimeMonitor.hpp>
 #  include <Teuchos_oblackholestream.hpp>
 
+#  include <functional>
 #  include <memory>
 
 #  include "base/portable_laplace_operator_base.h"
 #  include "solver_timings.h"
 
 DEAL_II_NAMESPACE_OPEN
+
+// Adds to the values of a CRS matrix on the device. rows(i) and columns(i):
+// the row and column of the matrix for the DoF index i of MatrixFree (owned
+// DoFs first, then ghosts), -1 for those left out (constrained DoFs, rows of
+// other ranks).
+template <typename RowPtrView, typename EntriesView, typename ValuesView>
+struct DeviceCrsAccess
+{
+  using IndexView = Kokkos::View<int *, MemorySpace::Default::kokkos_space>;
+
+  IndexView   rows, columns;
+  RowPtrView  row_ptr;
+  EntriesView entries;
+  ValuesView  values;
+
+  KOKKOS_INLINE_FUNCTION void
+  add(const unsigned int row_dof, const unsigned int column_dof, const double value) const
+  {
+    const int row    = rows(row_dof);
+    const int column = columns(column_dof);
+    if (row < 0 || column < 0)
+      return;
+    for (auto k = row_ptr(row); k < row_ptr(row + 1); ++k)
+      if (static_cast<int>(entries(k)) == column)
+        {
+          Kokkos::atomic_add(&values(k), static_cast<typename ValuesView::value_type>(value));
+          return;
+        }
+  }
+};
+
+
 
 template <int dim, typename Number, typename Material>
 class TangentMueLu
@@ -59,11 +92,15 @@ public:
   // host: FEValues loop on the host; probe: one application of the level
   // operator per color of DoFs, the matrix values written on the device (one
   // rank only); check: both, with the largest difference printed
+  // cells: the element matrices on the device, added to the matrix values
+  // (one rank only for now); check_cells: host and cells
   enum class Assembly
   {
     host,
     probe,
-    check
+    check,
+    cells,
+    check_cells
   };
   Assembly assembly = Assembly::host;
 
@@ -111,10 +148,29 @@ public:
   void
   assemble_by_probing(const LevelMatrixType &level_operator);
 
-private:
-
   using MemorySpaceType = MemorySpace::Default;
   using MatrixType      = LinearAlgebra::TpetraWrappers::SparseMatrix<Number, MemorySpaceType>;
+  using CrsMatrixType =
+    std::remove_reference_t<decltype(std::declval<MatrixType &>().trilinos_matrix())>;
+  using LocalMatrixType = typename CrsMatrixType::local_matrix_device_type;
+  using CellAccess      = DeviceCrsAccess<typename LocalMatrixType::row_map_type,
+                                     typename LocalMatrixType::index_type,
+                                     decltype(std::declval<CrsMatrixType &>().getLocalValuesDevice(
+                                       Tpetra::Access::OverwriteAll))>;
+
+  // adds the element matrices of the level operator: set by the owner of the
+  // operator, which knows its type
+  std::function<void(const CellAccess &)> cell_assembler;
+
+  // the index tables of CellAccess and the diagonal entries of the
+  // constrained rows
+  void
+  setup_cells(const LevelMatrixType &level_operator);
+
+  void
+  assemble_by_cells(const LevelMatrixType &level_operator);
+
+private:
   using TpetraVector    = LinearAlgebra::TpetraWrappers::Vector<Number, MemorySpaceType>;
   using AMGType = LinearAlgebra::TpetraWrappers::PreconditionAMGMueLu<Number, MemorySpaceType>;
   using MultiVector =
@@ -149,6 +205,11 @@ private:
   Kokkos::View<unsigned int *, DeviceSpace> entry_row;
   std::vector<unsigned int>                 color_begin;
   VectorType                                probe, response;
+
+  // assembly by cells
+  typename CellAccess::IndexView           cell_rows, cell_columns;
+  Kokkos::View<std::size_t *, DeviceSpace> constrained_diagonal;
+  bool                                     cells_ready = false;
 };
 
 
@@ -399,13 +460,104 @@ TangentMueLu<dim, Number, Material>::assemble_by_probing(const LevelMatrixType &
 
 template <int dim, typename Number, typename Material>
 void
+TangentMueLu<dim, Number, Material>::setup_cells(const LevelMatrixType &level_operator)
+{
+  AssertThrow(Utilities::MPI::n_mpi_processes(comm) == 1,
+              ExcMessage("Assembly by cells: the rows of other ranks are not handled yet."));
+
+  const auto &crs     = matrix.trilinos_matrix();
+  const auto  row_map = crs.getRowMap();
+  const auto  col_map = crs.getColMap();
+
+  // DoF indices of MatrixFree: those of the vectors of the level operator
+  level_operator.initialize_dof_vector(probe);
+  const auto        &partitioner = *probe.get_partitioner();
+  const unsigned int n_owned     = partitioner.locally_owned_size();
+  const unsigned int n_local     = n_owned + partitioner.n_ghost_indices();
+
+  cell_rows               = typename CellAccess::IndexView("TangentMueLu cell rows", n_local);
+  cell_columns            = typename CellAccess::IndexView("TangentMueLu cell columns", n_local);
+  auto       rows_host    = Kokkos::create_mirror_view(cell_rows);
+  auto       columns_host = Kokkos::create_mirror_view(cell_columns);
+  const auto invalid =
+    Teuchos::OrdinalTraits<typename CrsMatrixType::local_ordinal_type>::invalid();
+  for (unsigned int i = 0; i < n_local; ++i)
+    {
+      const types::global_dof_index global = partitioner.local_to_global(i);
+      rows_host(i)                         = -1;
+      columns_host(i)                      = -1;
+      if (constraints.is_constrained(global))
+        continue;
+      if (i < n_owned)
+        rows_host(i) = row_map->getLocalElement(global);
+      const auto column = col_map->getLocalElement(global);
+      if (column != invalid)
+        columns_host(i) = column;
+    }
+  Kokkos::deep_copy(cell_rows, rows_host);
+  Kokkos::deep_copy(cell_columns, columns_host);
+
+  // constrained rows: a unit diagonal, as in the level operator
+  const auto               local   = crs.getLocalMatrixHost();
+  const auto               row_ptr = local.graph.row_map;
+  const auto               columns = local.graph.entries;
+  std::vector<std::size_t> diagonal;
+  for (unsigned int r = 0; r < static_cast<unsigned int>(local.numRows()); ++r)
+    {
+      const auto global = row_map->getGlobalElement(r);
+      if (!constraints.is_constrained(global))
+        continue;
+      for (auto k = row_ptr(r); k < row_ptr(r + 1); ++k)
+        if (col_map->getGlobalElement(columns(k)) == global)
+          diagonal.push_back(k);
+    }
+  Kokkos::View<std::size_t *, Kokkos::HostSpace> diagonal_host("constrained diagonal host",
+                                                               diagonal.size());
+  for (std::size_t i = 0; i < diagonal.size(); ++i)
+    diagonal_host(i) = diagonal[i];
+  constrained_diagonal = Kokkos::create_mirror_view_and_copy(DeviceSpace(), diagonal_host);
+  cells_ready          = true;
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentMueLu<dim, Number, Material>::assemble_by_cells(const LevelMatrixType &level_operator)
+{
+  AssertThrow(cell_assembler, ExcMessage("Assembly by cells needs the cell assembler."));
+  if (!cells_ready)
+    setup_cells(level_operator);
+
+  auto      &crs    = matrix.trilinos_matrix();
+  const auto local  = crs.getLocalMatrixDevice();
+  auto       values = crs.getLocalValuesDevice(Tpetra::Access::OverwriteAll);
+  Kokkos::deep_copy(values, 0.);
+
+  cell_assembler(
+    CellAccess{cell_rows, cell_columns, local.graph.row_map, local.graph.entries, values});
+
+  const auto diagonal = constrained_diagonal;
+  Kokkos::parallel_for(
+    "TangentMueLu constrained diagonal",
+    Kokkos::RangePolicy<DeviceSpace::execution_space>(0, diagonal.extent(0)),
+    KOKKOS_LAMBDA(const std::size_t i) { values(diagonal(i)) = 1.; });
+  Kokkos::fence();
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
 TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMatrixType *level_operator)
 {
   Timer timer;
   AssertThrow(assembly == Assembly::host || level_operator != nullptr,
               ExcMessage("Assembly by probing needs the level operator."));
 
-  if (assembly != Assembly::probe)
+  const bool by_cells = (assembly == Assembly::cells || assembly == Assembly::check_cells);
+  const bool check    = (assembly == Assembly::check || assembly == Assembly::check_cells);
+  if (assembly == Assembly::host || check)
     {
       const SolverTimings::Scope timing("update: AMG assembly (host)");
       assemble_on_host(u);
@@ -414,16 +566,22 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
     {
       // check: keep the values of the host assembly
       std::vector<Number> host_values;
-      if (assembly == Assembly::check)
+      if (check)
         {
           const auto values = matrix.trilinos_matrix().getLocalValuesHost(Tpetra::Access::ReadOnly);
           host_values.assign(values.data(), values.data() + values.extent(0));
         }
-      {
-        const SolverTimings::Scope timing("update: AMG assembly (probing)");
-        assemble_by_probing(*level_operator);
-      }
-      if (assembly == Assembly::check)
+      if (by_cells)
+        {
+          const SolverTimings::Scope timing("update: AMG assembly (cells)");
+          assemble_by_cells(*level_operator);
+        }
+      else
+        {
+          const SolverTimings::Scope timing("update: AMG assembly (probing)");
+          assemble_by_probing(*level_operator);
+        }
+      if (check)
         {
           // the constrained rows hold only their diagonal, scaled differently
           const auto  &crs     = matrix.trilinos_matrix();
@@ -445,10 +603,10 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u, const LevelMat
                   max_value      = std::max(max_value, std::abs(host_values[k]));
                 }
             }
-          std::cout << "  AMG matrix, probing against host assembly: " << n_colors
-                    << " colors, largest entry " << max_value << ", largest difference "
-                    << max_difference << " (" << n_constrained_rows << " constrained rows left out)"
-                    << std::endl;
+          std::cout << "  AMG matrix, " << (by_cells ? "cells" : "probing")
+                    << " against host assembly: largest entry " << max_value
+                    << ", largest difference " << max_difference << " (" << n_constrained_rows
+                    << " constrained rows left out)" << std::endl;
         }
     }
   t_assemble += timer.wall_time();

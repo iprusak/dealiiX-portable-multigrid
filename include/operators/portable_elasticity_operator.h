@@ -219,6 +219,16 @@ namespace Portable
     void
     evaluate_residual(VectorType &residual, const VectorType &u) const;
 
+    // The element matrices of the operator linearized at the data stored by
+    // evaluate_residual_and_linearize(), added on the device:
+    // matrix.add(row, column, value) (DEAL_II_HOST_DEVICE, called
+    // concurrently) gets the DoF indices of the vectors of this operator,
+    // owned DoFs first, then ghosts. Rows and columns of constrained DoFs are
+    // left out. Owned cells only; no hanging nodes; not at storage level 0.
+    template <typename MatrixAccess>
+    void
+    add_linearized_matrix(const MatrixAccess &matrix) const;
+
     // the integrals over the domain of P = material.stress(grad u)
     // (row-major, dim * dim numbers), of 1 and of det(F), summed over the
     // ranks: for volume averages such as the macroscopic stress
@@ -599,6 +609,39 @@ namespace Portable
                                                                 n_dof_handler,
                                                                 colored_data),
                          apply_kernel);
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  template <typename MatrixAccess>
+  void
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::add_linearized_matrix(
+    const MatrixAccess &matrix) const
+  {
+    using LocalOperator = LocalElasticityMatrixOperator<dim,
+                                                        fe_degree,
+                                                        n_q_points_1d,
+                                                        number,
+                                                        Material,
+                                                        BatchedFEEvaluation,
+                                                        MatrixAccess>;
+    AssertThrow(!has_hanging_nodes && !linearization_from_solution, ExcNotImplemented());
+    AssertThrow(
+      n_linearization_components == 0 || linearization_data.values.extent(0) == n_q_points_total,
+      ExcMessage("add_linearized_matrix() needs evaluate_residual_and_linearize() first"));
+
+    // the cell loop wants a source and a destination
+    VectorType unused_src, unused_dst;
+    initialize_dof_vector(unused_src);
+    initialize_dof_vector(unused_dst);
+    Copy::Portable::internal::batched::cell_loop(
+      matrix_free,
+      with_shape_data(LocalOperator(material, linearization_data, matrix)),
+      unused_src,
+      unused_dst,
+      requested_batch_size);
+    Kokkos::fence();
   }
 
 

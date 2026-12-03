@@ -155,6 +155,11 @@ private:
     LevelMatrixType                                       *matrix = nullptr;
     std::function<void(const VectorType &)>                linearize;
     std::function<std::shared_ptr<BlockJacobiType>()>      block_jacobi;
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+    // adds the element matrices of the level to the matrix of the AMG
+    std::function<void(const typename TangentMueLu<dim, Number, Material>::CellAccess &)>
+      assemble_cells;
+#endif
     std::unique_ptr<Portable::MGTransferBase<dim, Number>> transfer; // to the next finer
     VectorType                                             state;
   };
@@ -215,6 +220,11 @@ TangentPMG<dim, Number, Material>::TangentPMG(
   fine_level.matrix     = &fine;
   auto *fine_ptr          = &fine;
   fine_level.block_jacobi = [fine_ptr]() { return fine_ptr->compute_nodal_block_jacobi(); };
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+  fine_level.assemble_cells =
+    [fine_ptr](const typename TangentMueLu<dim, Number, Material>::CellAccess &access)
+  { fine_ptr->get_operator().add_linearized_matrix(access); };
+#endif
   levels.push_back(std::move(fine_level));
 
   const unsigned int n = levels.size();
@@ -261,6 +271,7 @@ TangentPMG<dim, Number, Material>::TangentPMG(
         std::make_unique<TangentMueLu<dim, Number, Material>>(levels[0].matrix->get_dof_handler(),
                                                               *levels[0].transfer_constraints,
                                                               material);
+      coarse_amg->cell_assembler = levels[0].assemble_cells;
 #else
       AssertThrow(false, ExcMessage("The AMG coarse solver needs deal.II with Tpetra + MueLu."));
 #endif
@@ -360,10 +371,14 @@ TangentPMG<dim, Number, Material>::set_coarse_assembly(const std::string &assemb
   if (coarse_amg)
     {
       using Assembly = typename TangentMueLu<dim, Number, Material>::Assembly;
-      AssertThrow(assembly == "host" || assembly == "probe" || assembly == "check",
-                  ExcMessage("--amg-assembly must be host, probe or check"));
-      coarse_amg->assembly =
-        (assembly == "host") ? Assembly::host : (assembly == "probe") ? Assembly::probe : Assembly::check;
+      AssertThrow(assembly == "host" || assembly == "probe" || assembly == "check" ||
+                    assembly == "cells" || assembly == "check-cells",
+                  ExcMessage("--amg-assembly must be host, probe, check, cells or check-cells"));
+      coarse_amg->assembly = (assembly == "host")  ? Assembly::host :
+                             (assembly == "probe") ? Assembly::probe :
+                             (assembly == "check") ? Assembly::check :
+                             (assembly == "cells") ? Assembly::cells :
+                                                     Assembly::check_cells;
     }
 #else
   (void)assembly;
@@ -426,6 +441,11 @@ TangentPMG<dim, Number, Material>::add_coarser_levels(const Triangulation<dim> &
       CoarseOperator *op_ptr = op.get();
       level.linearize        = [op_ptr](const VectorType &u) { op_ptr->linearize(u); };
       level.block_jacobi     = [op_ptr]() { return op_ptr->compute_nodal_block_jacobi(); };
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+      level.assemble_cells =
+        [op_ptr](const typename TangentMueLu<dim, Number, Material>::CellAccess &access)
+      { op_ptr->get_operator().add_linearized_matrix(access); };
+#endif
       level.matrix           = op.get();
       level.owned_matrix     = std::move(op);
       level.transfer =
