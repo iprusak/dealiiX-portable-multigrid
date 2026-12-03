@@ -86,6 +86,10 @@ public:
   void
   set_coarse_deterministic(const bool deterministic);
 
+  // power iterations of MueLu's eigenvalue estimates (0: its default)
+  void
+  set_coarse_eigenvalue_iterations(const unsigned int n);
+
   // estimate the eigenvalues of the smoothers in update() instead of in
   // their first application, and keep the largest one per level (0: no
   // smoother on that level)
@@ -263,6 +267,20 @@ TangentPMG<dim, Number, Material>::set_coarse_deterministic(const bool determini
     coarse_amg->deterministic = deterministic;
 #else
   (void)deterministic;
+#endif
+}
+
+
+
+template <int dim, typename Number, typename Material>
+void
+TangentPMG<dim, Number, Material>::set_coarse_eigenvalue_iterations(const unsigned int n)
+{
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+  if (coarse_amg)
+    coarse_amg->eigenvalue_iterations = n;
+#else
+  (void)n;
 #endif
 }
 
