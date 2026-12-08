@@ -53,10 +53,12 @@ for pid in $pids; do
   wait $pid || { echo "build failed, see $BUILD_PREFIX-*.log"; exit 1; }
 done
 
+# bash's time: /usr/bin/time is missing on the compute nodes
+TIMEFORMAT="wall time %R s"
 for number in double float; do
   echo
   echo "=============== levels in $number"
-  /usr/bin/time -f "wall time %e s" \
+  time \
     "$BUILD_PREFIX-$number"/source/newton_elasticity/program $DEGREE 0 20 0 1e-6 0 \
     --mesh="$MESH" --stretch=0.4938015821857216 --youngs=5.46e3 --material=$MATERIAL \
     --first-step=0.01 --extrapolate --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 \
