@@ -8,14 +8,22 @@
 
 # The Newton driver with the p-multigrid levels in double and in float
 # (NEWTON_ELASTICITY_PMG_NUMBER; MueLu in double either way) on one A100 of
-# Alex: builds source/newton_elasticity once per number type in
-# BUILD_PREFIX-<number>, then runs the case below with each build.
+# Alex: builds source/newton_elasticity once per number type and Ogden
+# storage level in BUILD_PREFIX-<number>[-L<level>], then runs the case below
+# with each build.
 # Submit from the repository: sbatch scripts/newton_float_pmg_alex.sbatch
 #
 #   DEGREE=2           polynomial degree
 #   MATERIAL=ogden     svk or ogden
 #   MESH=$PWD/../dealiiX-portable-multigrid/performance_tests/elasticity_residual/meshes/alveolar_hex_small.msh
 #   EXTRA=""           further driver options
+#   VARIANTS=""        in place of NUMBERS x LEVELS: number:level pairs,
+#                      e.g. "double:1 float:0 float:1 float:5"
+#   CHECK=0            1: first run once more with --amg-assembly=check
+#                      (level 0 always assembles the AMG matrix on the host)
+#   NUMBERS="double float"
+#   LEVELS=1           Ogden storage levels 0 .. 5 (NEWTON_ELASTICITY_OGDEN_LEVEL);
+#                      level 1 builds in BUILD_PREFIX-<number>, others in -L<level>
 #   BUILD_PREFIX=build-a100-newton
 #   ENV=$HOME/sw/env-alex-a100.sh   the modules and paths of the build, sourced
 # The case: the alveolar SVK case of the ExaDG comparison (isotropic stretch,
@@ -26,6 +34,10 @@ DEGREE=${DEGREE:-2}
 MATERIAL=${MATERIAL:-ogden}
 MESH=${MESH:-$SLURM_SUBMIT_DIR/../dealiiX-portable-multigrid/performance_tests/elasticity_residual/meshes/alveolar_hex_small.msh}
 EXTRA=${EXTRA:-}
+CHECK=${CHECK:-0}
+VARIANTS=${VARIANTS:-}
+NUMBERS=${NUMBERS:-double float}
+LEVELS=${LEVELS:-1}
 BUILD_PREFIX=${BUILD_PREFIX:-build-a100-newton}
 ENV=${ENV:-$HOME/sw/env-alex-a100.sh}
 
@@ -38,14 +50,30 @@ hostname
 git log --oneline -1
 nvidia-smi --query-gpu=name,memory.total --format=csv
 
-# both builds at once, half of the cores each
+build_dir() { [ "$2" = 1 ] && echo "$BUILD_PREFIX-$1" || echo "$BUILD_PREFIX-$1-L$2"; }
+
+# all builds at once, the cores shared
+if [ -z "$VARIANTS" ]; then
+  for number in $NUMBERS; do
+    for level in $LEVELS; do
+      VARIANTS="$VARIANTS $number:$level"
+    done
+  done
+fi
+builds=""
+for v in $VARIANTS; do
+  IFS=: read number level <<< "$v"
+  builds="$builds $(build_dir $number $level):$number:$level"
+done
+n_builds=$(echo $builds | wc -w)
+jobs=$(( SLURM_CPUS_PER_TASK / n_builds )); [ $jobs -ge 1 ] || jobs=1
 pids=""
-for number in double float; do
-  build=$BUILD_PREFIX-$number
+for b in $builds; do
+  IFS=: read build number level <<< "$b"
   (cmake -S . -B "$build" -DDEAL_II_DIR="$DX_DEALII" -DCMAKE_BUILD_TYPE=Release \
      -DPORTABLE_MULTIGRID_BENCHMARKS=OFF -DNEWTON_ELASTICITY_PMG_NUMBER="$number" \
-     > "$build.configure.log" &&
-     cmake --build "$build" --target source.newton_elasticity -j $((SLURM_CPUS_PER_TASK / 2)) \
+     -DNEWTON_ELASTICITY_OGDEN_LEVEL="$level" > "$build.configure.log" &&
+     cmake --build "$build" --target source.newton_elasticity -j $jobs \
      > "$build.build.log") &
   pids="$pids $!"
 done
@@ -55,12 +83,23 @@ done
 
 # bash's time: /usr/bin/time is missing on the compute nodes
 TIMEFORMAT="wall time %R s"
-for number in double float; do
+run() {
+  local build=$1 number=$2 level=$3 assembly=$4
   echo
-  echo "=============== levels in $number"
+  echo "=============== levels in $number, Ogden storage level $level, AMG assembly $assembly"
   time \
-    "$BUILD_PREFIX-$number"/source/newton_elasticity/program $DEGREE 0 20 0 1e-6 0 \
+    "$build"/source/newton_elasticity/program $DEGREE 0 20 0 1e-6 0 \
     --mesh="$MESH" --stretch=0.4938015821857216 --youngs=5.46e3 --material=$MATERIAL \
     --first-step=0.01 --extrapolate --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 \
-    --pmg --coarse=amg --amg-every=100 --device-memory $EXTRA
+    --pmg --coarse=amg --amg-every=100 --amg-assembly=$assembly --device-memory $EXTRA
+}
+first=1
+for b in $builds; do
+  IFS=: read build number level <<< "$b"
+  assembly=cells; [ "$level" = 0 ] && assembly=host
+  if [ "$CHECK" = 1 ] && [ $first = 1 ] && [ "$level" != 0 ]; then
+    run "$build" $number $level check
+  fi
+  first=0
+  run "$build" $number $level $assembly
 done
