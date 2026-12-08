@@ -11,7 +11,8 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "kernels/portable_local_elasticity_operator.h"
+// the materials; the operator header includes what the kernel header needs
+#include "operators/portable_elasticity_operator.h"
 
 DEAL_II_NAMESPACE_OPEN
 
