@@ -10,7 +10,11 @@
 
 #include "operators/portable_elasticity_operator.h"
 
-using Number = double;
+// the CMake variable ELASTICITY_RESIDUAL_NUMBER (instantiations.cmake)
+#ifndef ELASTICITY_RESIDUAL_NUMBER
+#  define ELASTICITY_RESIDUAL_NUMBER double
+#endif
+using Number = ELASTICITY_RESIDUAL_NUMBER;
 
 using MaterialLinear = dealii::Portable::LinearElasticMaterial<3, Number>;
 using MaterialSvk    = dealii::Portable::SaintVenantKirchhoffMaterial<3, Number>;

@@ -48,6 +48,8 @@
 //   ignored), u = 0 on the faces at x_min only (the walls of an alveolar
 //   geometry stay free); the field of ogden vanishes on the bounding box
 //
+// The number type of the operator, the vectors and the stored data is
+// ELASTICITY_RESIDUAL_NUMBER (double or float, set at configure time).
 // Only the materials and degrees of the CMake variables
 // ELASTICITY_RESIDUAL_MATERIALS and ELASTICITY_RESIDUAL_DEGREES are compiled
 // (instantiations.cmake), all of them by default. Each combination is a

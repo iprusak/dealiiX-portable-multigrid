@@ -1,9 +1,12 @@
 # Which materials and degrees program.cc instantiates, e.g.
 #   -DELASTICITY_RESIDUAL_MATERIALS=svk -DELASTICITY_RESIDUAL_DEGREES="2;3"
+# and in which precision (-DELASTICITY_RESIDUAL_NUMBER=float)
 # (every combination is a set of nvcc kernels of its own)
 set(ELASTICITY_RESIDUAL_MATERIALS "svk;linear;ogden" CACHE STRING
   "materials to compile: svk, linear, ogden, ogden2 .. ogden5 (the stored levels of OgdenLinearization), svk0, ogden0 (nothing stored), ogdenj (ogden, Jacobi eigensolver)")
 set(ELASTICITY_RESIDUAL_DEGREES "1;2;3;4" CACHE STRING "degrees to compile: 1 to 4")
+set(ELASTICITY_RESIDUAL_NUMBER "double" CACHE STRING
+  "number type of the operator, vectors and stored data: double or float")
 
 # this directory, so that the top-level CMakeLists.txt can call the functions too
 set(_elasticity_residual_dir ${CMAKE_CURRENT_LIST_DIR})
@@ -52,6 +55,12 @@ endfunction()
 
 # The same selection as macros, for the run-time dispatch of program.cc
 function(elasticity_residual_instantiations _target)
+  if(NOT ELASTICITY_RESIDUAL_NUMBER MATCHES "^(double|float)$")
+    message(FATAL_ERROR "ELASTICITY_RESIDUAL_NUMBER must be double or float, "
+      "not ${ELASTICITY_RESIDUAL_NUMBER}")
+  endif()
+  target_compile_definitions(${_target} PRIVATE
+    ELASTICITY_RESIDUAL_NUMBER=${ELASTICITY_RESIDUAL_NUMBER})
   foreach(_material ${_elasticity_residual_all_materials})
     string(TOUPPER ${_material} _upper)
     if(_material IN_LIST ELASTICITY_RESIDUAL_MATERIALS)

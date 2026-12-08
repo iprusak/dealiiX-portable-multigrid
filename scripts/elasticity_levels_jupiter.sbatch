@@ -30,6 +30,8 @@
 #   RUN_TIMEOUT=1800    seconds per program run (an OOM can hang the ranks)
 #   REPS=20             repetitions per variant
 #   BUILD=$HOME/codes/dealiiX-portable-multigrid/build-elasticity-levels
+#                       (a build with -DELASTICITY_RESIDUAL_NUMBER=float times
+#                       the operators in single precision)
 # A run whose srun fails with a SLURM communication error ("Unable to confirm
 # allocation", "Socket timed out") is retried up to 3 times, 60 s apart.
 
