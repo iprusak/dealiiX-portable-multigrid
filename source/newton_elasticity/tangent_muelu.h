@@ -6,7 +6,9 @@
 // from the element matrices of the level operator or on the host, smoothed
 // aggregation with Chebyshev smoothing and a direct coarse solve,
 // near null space = rigid body modes of the reference configuration. Needs a
-// deal.II with Trilinos Tpetra + MueLu.
+// deal.II with Trilinos Tpetra + MueLu. The matrix and MueLu are in double;
+// Number is that of the level vectors (float: converted at the interface),
+// Material the double material of the assembly.
 
 #include <deal.II/base/config.h>
 
@@ -111,8 +113,10 @@ public:
   using VectorType = LinearAlgebra::distributed::Vector<Number, MemorySpace::Default>;
 
 private:
+  // the matrix and MueLu in double, whatever the number type of the level
+  using AMGNumber       = double;
   using MemorySpaceType = MemorySpace::Default;
-  using MatrixType      = LinearAlgebra::TpetraWrappers::SparseMatrix<Number, MemorySpaceType>;
+  using MatrixType      = LinearAlgebra::TpetraWrappers::SparseMatrix<AMGNumber, MemorySpaceType>;
   using CrsMatrixType =
     std::remove_reference_t<decltype(std::declval<MatrixType &>().trilinos_matrix())>;
   using LocalMatrixType = typename CrsMatrixType::local_matrix_device_type;
@@ -172,14 +176,14 @@ public:
   double t_assemble = 0., t_setup = 0.;
 
 private:
-  using DeviceSpace     = MemorySpaceType::kokkos_space;
-  using TpetraVector    = LinearAlgebra::TpetraWrappers::Vector<Number, MemorySpaceType>;
-  using AMGType = LinearAlgebra::TpetraWrappers::PreconditionAMGMueLu<Number, MemorySpaceType>;
+  using DeviceSpace  = MemorySpaceType::kokkos_space;
+  using TpetraVector = LinearAlgebra::TpetraWrappers::Vector<AMGNumber, MemorySpaceType>;
+  using AMGType = LinearAlgebra::TpetraWrappers::PreconditionAMGMueLu<AMGNumber, MemorySpaceType>;
   using MultiVector =
-    LinearAlgebra::TpetraWrappers::TpetraTypes::MultiVectorType<Number, MemorySpaceType>;
+    LinearAlgebra::TpetraWrappers::TpetraTypes::MultiVectorType<AMGNumber, MemorySpaceType>;
 
   const DoFHandler<dim>           &dof_handler;
-  const AffineConstraints<Number> &constraints;
+  AffineConstraints<AMGNumber>     constraints;
   const Material                   material;
   const MappingQ<dim>              mapping;
   const QGauss<dim>                quadrature;
@@ -226,7 +230,6 @@ TangentMueLu<dim, Number, Material>::TangentMueLu(const DoFHandler<dim>         
                                                   const AffineConstraints<Number> &constraints,
                                                   const Material                  &material)
   : dof_handler(dof_handler)
-  , constraints(constraints)
   , material(material)
   , mapping(dof_handler.get_fe().degree)
   , quadrature(dof_handler.get_fe().degree + 1)
@@ -234,9 +237,10 @@ TangentMueLu<dim, Number, Material>::TangentMueLu(const DoFHandler<dim>         
   , locally_owned_dofs(dof_handler.locally_owned_dofs())
   , locally_relevant_dofs(DoFTools::extract_locally_relevant_dofs(dof_handler))
 {
+  this->constraints.copy_from(constraints);
   auto timing = std::make_unique<SolverTimings::Scope>("setup: p-multigrid: AMG matrix pattern");
   DynamicSparsityPattern dsp(locally_relevant_dofs);
-  DoFTools::make_sparsity_pattern(dof_handler, dsp, constraints, false);
+  DoFTools::make_sparsity_pattern(dof_handler, dsp, this->constraints, false);
   SparsityTools::distribute_sparsity_pattern(dsp, locally_owned_dofs, comm, locally_relevant_dofs);
   matrix.reinit(locally_owned_dofs, locally_owned_dofs, dsp, comm);
 
@@ -268,10 +272,11 @@ TangentMueLu<dim, Number, Material>::assemble_on_host(const VectorType &u)
   // 1. u with ghost values on the host
   LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
   rw.import_elements(u, VectorOperation::insert);
-  LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> u_host(locally_owned_dofs,
-                                                                       locally_relevant_dofs,
-                                                                       comm);
-  u_host.import_elements(rw, VectorOperation::insert);
+  LinearAlgebra::distributed::Vector<AMGNumber, MemorySpace::Host> u_host(locally_owned_dofs,
+                                                                          locally_relevant_dofs,
+                                                                          comm);
+  for (const auto i : locally_owned_dofs)
+    u_host(i) = rw(i);
   u_host.update_ghost_values();
 
   // 2. K_ij = (grad phi_i, dP(grad u; grad phi_j))
@@ -280,10 +285,10 @@ TangentMueLu<dim, Number, Material>::assemble_on_host(const VectorType &u)
   const FEValuesExtractors::Vector displacement(0);
 
   const unsigned int                   n = fe.n_dofs_per_cell();
-  FullMatrix<Number>                   cell_matrix(n, n);
-  std::vector<types::global_dof_index> dof_indices(n);
-  std::vector<Tensor<2, dim, Number>>  grad_u(quadrature.size());
-  std::vector<Tensor<2, dim, Number>>  grad_phi(n);
+  FullMatrix<AMGNumber>                  cell_matrix(n, n);
+  std::vector<types::global_dof_index>   dof_indices(n);
+  std::vector<Tensor<2, dim, AMGNumber>> grad_u(quadrature.size());
+  std::vector<Tensor<2, dim, AMGNumber>> grad_phi(n);
 
   matrix = 0.;
   for (const auto &cell : dof_handler.active_cell_iterators())
@@ -298,7 +303,7 @@ TangentMueLu<dim, Number, Material>::assemble_on_host(const VectorType &u)
               grad_phi[i] = fe_values[displacement].gradient(i, q);
             for (unsigned int j = 0; j < n; ++j)
               {
-                const Tensor<2, dim, Number> dP =
+                const Tensor<2, dim, AMGNumber> dP =
                   material.linearized_stress(grad_u[q], grad_phi[j]) * fe_values.JxW(q);
                 for (unsigned int i = 0; i < n; ++i)
                   cell_matrix(i, j) += scalar_product(grad_phi[i], dP);
@@ -454,7 +459,7 @@ TangentMueLu<dim, Number, Material>::assemble_by_cells()
       for (unsigned int k = 0; k < n; ++k)
         {
           const types::global_dof_index column = columns(k);
-          const Number                  value  = values(k);
+          const AMGNumber               value  = values(k);
           matrix.add(rows(k), 1, &column, &value, false);
         }
       matrix.compress(VectorOperation::add);
@@ -476,7 +481,7 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
   if (assembly != Assembly::host)
     {
       // check: keep the values of the host assembly
-      std::vector<Number> host_values;
+      std::vector<AMGNumber> host_values;
       if (assembly == Assembly::check)
         {
           const auto values = matrix.trilinos_matrix().getLocalValuesHost(Tpetra::Access::ReadOnly);
@@ -604,10 +609,15 @@ TangentMueLu<dim, Number, Material>::vmult(VectorType &dst, const VectorType &sr
   masked_src.scale(free_mask);
 
   // the locally owned DoFs of both vector types are in the same order
+  using ExecutionSpace = DeviceSpace::execution_space;
   {
-    Kokkos::View<const Number *, DeviceSpace> in(masked_src.get_values(), n);
+    const Number *in = masked_src.get_values();
     auto out = src_tpetra.trilinos_vector().getLocalViewDevice(Tpetra::Access::OverwriteAll);
-    Kokkos::deep_copy(Kokkos::subview(out, Kokkos::ALL(), 0), in);
+    Kokkos::parallel_for(
+      "TangentMueLu: src", Kokkos::RangePolicy<ExecutionSpace>(0, n), KOKKOS_LAMBDA(const int i) {
+        out(i, 0) = in[i];
+      });
+    Kokkos::fence();
   }
 
   {
@@ -616,9 +626,13 @@ TangentMueLu<dim, Number, Material>::vmult(VectorType &dst, const VectorType &sr
   }
 
   {
-    auto in = dst_tpetra.trilinos_vector().getLocalViewDevice(Tpetra::Access::ReadOnly);
-    Kokkos::View<Number *, DeviceSpace> out(dst.get_values(), n);
-    Kokkos::deep_copy(out, Kokkos::subview(in, Kokkos::ALL(), 0));
+    auto    in  = dst_tpetra.trilinos_vector().getLocalViewDevice(Tpetra::Access::ReadOnly);
+    Number *out = dst.get_values();
+    Kokkos::parallel_for(
+      "TangentMueLu: dst", Kokkos::RangePolicy<ExecutionSpace>(0, n), KOKKOS_LAMBDA(const int i) {
+        out[i] = static_cast<Number>(in(i, 0));
+      });
+    Kokkos::fence();
   }
 
   // dst = mask * dst + (1 - mask) * src

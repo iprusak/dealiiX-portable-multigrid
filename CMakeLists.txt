@@ -115,6 +115,11 @@ if(PORTABLE_MULTIGRID_BENCHMARKS)
   endforeach()
 endif()
 
+if(TARGET source.newton_elasticity)
+  include(${CMAKE_SOURCE_DIR}/source/newton_elasticity/pmg_number.cmake)
+  newton_elasticity_pmg_number(source.newton_elasticity)
+endif()
+
 if(TARGET performance_tests.elasticity_residual)
   include(${CMAKE_SOURCE_DIR}/performance_tests/elasticity_residual/instantiations.cmake)
   # one translation unit per (material, degree), compiled in parallel
