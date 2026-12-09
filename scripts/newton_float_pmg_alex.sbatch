@@ -70,9 +70,11 @@ jobs=$(( SLURM_CPUS_PER_TASK / n_builds )); [ $jobs -ge 1 ] || jobs=1
 pids=""
 for b in $builds; do
   IFS=: read build number level <<< "$b"
-  (cmake -S . -B "$build" -DDEAL_II_DIR="$DX_DEALII" -DCMAKE_BUILD_TYPE=Release \
+  # configured build dirs: make reruns cmake itself when needed
+  ({ [ -f "$build/Makefile" ] ||
+     cmake -S . -B "$build" -DDEAL_II_DIR="$DX_DEALII" -DCMAKE_BUILD_TYPE=Release \
      -DPORTABLE_MULTIGRID_BENCHMARKS=OFF -DNEWTON_ELASTICITY_PMG_NUMBER="$number" \
-     -DNEWTON_ELASTICITY_OGDEN_LEVEL="$level" > "$build.configure.log" &&
+     -DNEWTON_ELASTICITY_OGDEN_LEVEL="$level" > "$build.configure.log"; } &&
      cmake --build "$build" --target source.newton_elasticity -j $jobs \
      > "$build.build.log") &
   pids="$pids $!"
