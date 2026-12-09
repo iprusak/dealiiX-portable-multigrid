@@ -16,7 +16,8 @@
 #   DEGREE=2           polynomial degree
 #   MATERIAL=ogden     svk or ogden
 #   MESH=$PWD/../dealiiX-portable-multigrid/performance_tests/elasticity_residual/meshes/alveolar_hex_small.msh
-#   EXTRA=""           further driver options
+#   LOAD_STEPS=20      load steps (plus the first step below)
+#   EXTRA=""           further driver options, e.g. --amg-adaptive=3
 #   VARIANTS=""        in place of NUMBERS x LEVELS: number:level pairs,
 #                      e.g. "double:1 float:0 float:1 float:5"
 #   CHECK=0            1: first run once more with --amg-assembly=check
@@ -27,12 +28,13 @@
 #   BUILD_PREFIX=build-a100-newton
 #   ENV=$HOME/sw/env-alex-a100.sh   the modules and paths of the build, sourced
 # The case: the alveolar SVK case of the ExaDG comparison (isotropic stretch,
-# 20 + 1 load steps, tolerances 1e-6), p-multigrid with one MueLu V-cycle on
+# LOAD_STEPS + 1 load steps, tolerances 1e-6), p-multigrid with one MueLu V-cycle on
 # degree 1, the AMG rebuilt once per load step.
 
 DEGREE=${DEGREE:-2}
 MATERIAL=${MATERIAL:-ogden}
 MESH=${MESH:-$SLURM_SUBMIT_DIR/../dealiiX-portable-multigrid/performance_tests/elasticity_residual/meshes/alveolar_hex_small.msh}
+LOAD_STEPS=${LOAD_STEPS:-20}
 EXTRA=${EXTRA:-}
 CHECK=${CHECK:-0}
 VARIANTS=${VARIANTS:-}
@@ -90,7 +92,7 @@ run() {
   echo
   echo "=============== levels in $number, Ogden storage level $level, AMG assembly $assembly"
   time \
-    "$build"/source/newton_elasticity/program $DEGREE 0 20 0 1e-6 0 \
+    "$build"/source/newton_elasticity/program $DEGREE 0 $LOAD_STEPS 0 1e-6 0 \
     --mesh="$MESH" --stretch=0.4938015821857216 --youngs=5.46e3 --material=$MATERIAL \
     --first-step=0.01 --extrapolate --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 \
     --pmg --coarse=amg --amg-every=100 --amg-assembly=$assembly --device-memory $EXTRA
