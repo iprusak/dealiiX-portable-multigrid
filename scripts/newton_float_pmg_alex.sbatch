@@ -20,6 +20,7 @@
 #   EXTRA=""           further driver options, e.g. --amg-adaptive=3
 #   VARIANTS=""        in place of NUMBERS x LEVELS: number:level[:amg],
 #                      e.g. "double:1 float:0 float:1 float:5:float"
+#   OUTERS=fcg         outer solvers, each variant runs once per entry (--outer=)
 #   AMG=double         number type of MueLu (NEWTON_ELASTICITY_AMG_NUMBER) of
 #                      the variants without one; float builds in ...-amgf
 #   CHECK=0            1: first run once more with --amg-assembly=check
@@ -42,6 +43,7 @@ EXTRA=${EXTRA:-}
 CHECK=${CHECK:-0}
 VARIANTS=${VARIANTS:-}
 AMG=${AMG:-double}
+OUTERS=${OUTERS:-fcg}
 NUMBERS=${NUMBERS:-double float}
 LEVELS=${LEVELS:-1}
 BUILD_PREFIX=${BUILD_PREFIX:-build-a100-newton}
@@ -102,22 +104,24 @@ done
 # bash's time: /usr/bin/time is missing on the compute nodes
 TIMEFORMAT="wall time %R s"
 run() {
-  local build=$1 number=$2 level=$3 amg=$4 assembly=$5
+  local build=$1 number=$2 level=$3 amg=$4 assembly=$5 outer=$6
   echo
-  echo "=============== levels in $number, Ogden storage level $level, AMG in $amg, AMG assembly $assembly"
+  echo "=============== levels in $number, Ogden storage level $level, AMG in $amg, AMG assembly $assembly, outer $outer"
   time \
     "$build"/source/newton_elasticity/program $DEGREE 0 $LOAD_STEPS 0 1e-6 0 \
     --mesh="$MESH" --stretch=0.4938015821857216 --youngs=5.46e3 --material=$MATERIAL \
     --first-step=0.01 --extrapolate --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 \
-    --pmg --coarse=amg --amg-every=100 --amg-assembly=$assembly --device-memory $EXTRA
+    --pmg --coarse=amg --amg-every=100 --amg-assembly=$assembly --outer=$outer --device-memory $EXTRA
 }
 first=1
 for b in $builds; do
   IFS=: read build number level amg <<< "$b"
   assembly=cells; [ "$level" = 0 ] && assembly=host
   if [ "$CHECK" = 1 ] && [ $first = 1 ] && [ "$level" != 0 ]; then
-    run "$build" $number $level $amg check
+    run "$build" $number $level $amg check ${OUTERS%% *}
   fi
   first=0
-  run "$build" $number $level $amg $assembly
+  for outer in $OUTERS; do
+    run "$build" $number $level $amg $assembly $outer
+  done
 done
