@@ -3,12 +3,13 @@
 // ea7b132, LinearElasticity::Parallel::Kokkos_LinearElasticityOperator), the
 // successor of kernels/elasticity_benchmark_kernel.h. Data layouts, Access and
 // Stress as there. Compared to the old kernel:
-//  - the three components of a point as one packet in shared memory (16
-//    bytes for float, one 128-bit access; 24 bytes for double),
+//  - the three components swept together, as one packet per point in shared
+//    memory (16 bytes for float, one 128-bit access; 24 bytes for double),
+//    not one component after the other: fewer barriers per batch,
 //  - rows of 4 or 8 points padded by one against bank conflicts,
 //  - elements per batch at compile time: the most active lanes per warp,
 //    then <= 16 KB shared memory, <= 28 KB (two packet buffers),
-//  - the gather fused into the first sweep and the scatter into the last,
+//  - persistent teams (default_n_teams()),
 //  - a compact path (5 scalar buffers) where two packet buffers exceed 28 KB.
 // Changes to the benchmark: templated on nm <= nq (benchmark: nm = nq - 1),
 // Access and Stress as in elasticity_benchmark_kernel.h, Path to force one of
