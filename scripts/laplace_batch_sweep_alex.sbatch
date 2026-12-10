@@ -7,22 +7,27 @@
 #SBATCH --output=laplace-batch-sweep-alex-%j.out
 
 # The vmult variants of performance_tests/abstracted_batched_laplace (BK3 and
-# the batched FEEvaluation ones) on the deformed doubling mesh of one size in
-# [MIN_DOFS, MAX_DOFS) for cells_per_batch = BATCHES (0 = the current rule),
-# per degree, on one A100 (40 GB) of Alex: the data for a batch-size rule.
+# the batched FEEvaluation ones) on the deformed doubling mesh of one size per
+# degree for cells_per_batch = BATCHES (0 = the current rule), on one A100
+# (40 GB) of Alex: the data for a batch-size rule. The size is the one mesh in
+# [MIN_DOFS, 2 MIN_DOFS), MIN_DOFS per degree: the deformed mesh stores the
+# inverse Jacobian per quadrature point, 72 (p+1)^3/p^3 bytes per DoF and
+# MatrixFree object (p = 1: 576 B), so p = 1 and 2 need smaller meshes.
 # Builds the program first (on the compute node).
 #
 #   SRC=$HOME/codes/dealiiX-portable-benchmark-kernel   BUILD=$SRC/build-a100
 #   DEGREES="1 2 3 4 5 6"   BATCHES="0 1 2 3 4 6 8 12 16 24 32"
-#   MIN_DOFS=20000000   MAX_DOFS=40000000   RUN_TIMEOUT=900
+#   MIN_DOFS_1=5000000   MIN_DOFS_2=10000000   MIN_DOFS=20000000 (p >= 3)
+#   RUN_TIMEOUT=900
 #   ENV=$HOME/sw/env-alex-a100.sh
 
 SRC=${SRC:-$HOME/codes/dealiiX-portable-benchmark-kernel}
 BUILD=${BUILD:-$SRC/build-a100}
 DEGREES=${DEGREES:-"1 2 3 4 5 6"}
 BATCHES=${BATCHES:-"0 1 2 3 4 6 8 12 16 24 32"}
+MIN_DOFS_1=${MIN_DOFS_1:-5000000}
+MIN_DOFS_2=${MIN_DOFS_2:-10000000}
 MIN_DOFS=${MIN_DOFS:-20000000}
-MAX_DOFS=${MAX_DOFS:-40000000}
 RUN_TIMEOUT=${RUN_TIMEOUT:-900}
 ENV=${ENV:-$HOME/sw/env-alex-a100.sh}
 
@@ -43,10 +48,15 @@ nvidia-smi --query-gpu=name,memory.total,clocks.max.sm --format=csv
 
 summary=""
 for degree in $DEGREES; do
+  case $degree in
+    1) min_dofs=$MIN_DOFS_1 ;;
+    2) min_dofs=$MIN_DOFS_2 ;;
+    *) min_dofs=$MIN_DOFS ;;
+  esac
   for batch in $BATCHES; do
     echo
     echo "=============== degree $degree, cells_per_batch $batch"
-    timeout $RUN_TIMEOUT $PROGRAM 3 $degree $MIN_DOFS $MAX_DOFS d d $batch
+    timeout $RUN_TIMEOUT $PROGRAM 3 $degree $min_dofs $((2 * min_dofs)) d d $batch
     status=$?
     summary="$summary\ndegree $degree batch $batch: exit $status"
   done
