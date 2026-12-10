@@ -155,6 +155,12 @@ using VectorType = LinearAlgebra::distributed::Vector<Number, MemorySpace::Defau
 #endif
 using PMGNumber = NEWTON_ELASTICITY_PMG_NUMBER;
 
+// number type of the MueLu AMG (CMake: NEWTON_ELASTICITY_AMG_NUMBER)
+#ifndef NEWTON_ELASTICITY_AMG_NUMBER
+#  define NEWTON_ELASTICITY_AMG_NUMBER double
+#endif
+using AMGNumber = NEWTON_ELASTICITY_AMG_NUMBER;
+
 // Ogden storage level (CMake: NEWTON_ELASTICITY_OGDEN_LEVEL): 0 nothing stored
 // (grad u recomputed), 1..5 OgdenLinearization gradient .. folded
 #ifndef NEWTON_ELASTICITY_OGDEN_LEVEL
@@ -434,7 +440,8 @@ run(const Options &options, const Material &material, const std::string &materia
                   "CG + MueLu to " + std::to_string(options.coarse_tolerance) :
                   std::string("MueLu V-cycle"))
             << ", outer " << (options.flexible_cg ? "FCG" : "CG")
-            << (mixed ? ", levels in float, AMG in double" : "") << std::endl;
+            << (mixed ? ", levels in float" : "") << ", AMG in "
+            << (std::is_same_v<AMGNumber, float> ? "float" : "double") << std::endl;
     }
 
   SolverTimings::memory("after the p-multigrid setup");
