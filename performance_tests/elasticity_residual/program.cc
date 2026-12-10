@@ -7,6 +7,8 @@
 //   vmult_fused      vmult_batched with the stress inside evaluate_and_apply()
 //   vmult_benchmark  the kernel of the dealii-X benchmarks
 //   vmult_bk3        the BK3-style counterpart of the benchmark kernel
+//   vmult_portable   the portable successor of the benchmark kernel (its own
+//                    batch size)
 //   (vmult_batched and vmult_fused are evaluate_residual{,_fused}(), which
 //   store nothing)
 //   residual_linearize       evaluate_residual_and_linearize(): vmult_batched
@@ -28,7 +30,8 @@
 // conditions on the boundary. Times are the maximum over the ranks, after
 // warm-up; |A src - A_dealii src| / |A_dealii src| checks that the variants agree
 // (for the linearized variants: against linearized).
-// All variants but vmult_dealii (one cell per team) run with the same batch:
+// All variants but vmult_dealii (one cell per team) and vmult_portable (its
+// own rule) run with the same batch:
 // cells_per_batch, or with 0 the benchmark's rule (10 kB of shared values per
 // batch, 1 to 32 cells). Every line prints the batch it ran with.
 // With svk, src is scaled by 0.05 (strains of a few percent). With ogden
