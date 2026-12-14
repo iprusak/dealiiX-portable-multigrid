@@ -179,6 +179,14 @@ namespace Portable
                        const bool                       overlap_communication_computation,
                        const unsigned int               cells_per_batch = 0);
 
+    // Periodicity u_s = u_m: periodicity holds such lines (one entry of
+    // weight 1, no inhomogeneity), which must also be in the constraints
+    // given to the constructor. Each slave s in the local_to_global maps is
+    // replaced by its master m, so that all kernels apply P^T A P; MatrixFree
+    // keeps s in its constrained DoFs (dst[s] = src[s]). One rank only.
+    void
+    apply_periodicity(const AffineConstraints<number> &periodicity);
+
     void
     vmult(VectorType &dst, const VectorType &src) const override;
 
@@ -553,6 +561,44 @@ namespace Portable
           }
       }
   }
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  void
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::apply_periodicity(
+    const AffineConstraints<number> &periodicity)
+  {
+    const auto &partitioner = matrix_free.get_vector_partitioner();
+    AssertThrow(!partitioner ||
+                  Utilities::MPI::n_mpi_processes(partitioner->get_mpi_communicator()) == 1,
+                ExcMessage("apply_periodicity(): one rank only"));
+
+    for (unsigned int color = 0; color < colored_graph.size(); ++color)
+      {
+        // a shallow copy: writing it changes the map of matrix_free
+        const auto local_to_global = matrix_free.get_data(color).local_to_global;
+        const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), local_to_global);
+        for (std::size_t i = 0; i < host.extent(0); ++i)
+          for (std::size_t cell = 0; cell < host.extent(1); ++cell)
+            {
+              const types::global_dof_index index = host(i, cell);
+              if (Copy::Portable::internal::is_constrained_dof_index(index))
+                continue;
+              const types::global_dof_index global =
+                partitioner ? partitioner->local_to_global(index) : index;
+              if (!periodicity.is_constrained(global))
+                continue;
+              const auto &entries = *periodicity.get_constraint_entries(global);
+              AssertThrow(entries.size() == 1 && entries[0].second == number(1) &&
+                            periodicity.get_inhomogeneity(global) == number(0),
+                          ExcMessage("apply_periodicity(): not an identity constraint"));
+              host(i, cell) =
+                partitioner ? partitioner->global_to_local(entries[0].first) : entries[0].first;
+            }
+        Kokkos::deep_copy(local_to_global, host);
+      }
+  }
+
+
 
 
 
