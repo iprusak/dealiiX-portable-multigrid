@@ -931,6 +931,69 @@ namespace Portable
 
 
 
+  // Material at grad u + H with a constant H: u = H X + w with a prescribed
+  // macroscopic gradient H and the operator acting on w (periodic w). Each
+  // function of grad u adds H; the functions of the linearization data pass
+  // through (the data hold grad u + H).
+  template <int dim, typename Number, typename Material>
+  struct AffineGradientMaterial : Material
+  {
+    Tensor<2, dim, Number> H;
+
+    AffineGradientMaterial() = default;
+
+    AffineGradientMaterial(const Material &material, const Tensor<2, dim, Number> &H)
+      : Material(material)
+      , H(H)
+    {}
+
+    DEAL_II_HOST_DEVICE Tensor<2, dim, Number>
+    stress(const Tensor<2, dim, Number> &grad_u) const
+    {
+      return Material::stress(grad_u + H);
+    }
+
+    template <typename Data>
+    DEAL_II_HOST_DEVICE Tensor<2, dim, Number>
+    stress_and_linearization_data(const Tensor<2, dim, Number> &grad_u, Data &data) const
+    {
+      return Material::stress_and_linearization_data(grad_u + H, data);
+    }
+
+    DEAL_II_HOST_DEVICE Tensor<2, dim, Number>
+    linearized_stress(const Tensor<2, dim, Number> &grad_u,
+                      const Tensor<2, dim, Number> &grad_du) const
+    {
+      return Material::linearized_stress(grad_u + H, grad_du);
+    }
+
+    template <typename Data,
+              typename = std::enable_if_t<!std::is_same_v<Data, Tensor<2, dim, Number>>>>
+    DEAL_II_HOST_DEVICE Tensor<2, dim, Number>
+    linearized_stress(const Data &data, const Tensor<2, dim, Number> &grad_du) const
+    {
+      return Material::linearized_stress(data, grad_du);
+    }
+
+    template <typename M = Material>
+    DEAL_II_HOST_DEVICE typename M::FoldedLinearizationData
+    folded_linearization_data(const Tensor<2, dim, Number> &grad_u) const
+    {
+      return M::folded_linearization_data(grad_u + H);
+    }
+
+    template <typename Data,
+              typename M = Material,
+              typename   = std::enable_if_t<!std::is_same_v<Data, Tensor<2, dim, Number>>>>
+    DEAL_II_HOST_DEVICE typename M::FoldedLinearizationData
+    folded_linearization_data(const Data &data) const
+    {
+      return M::folded_linearization_data(data);
+    }
+  };
+
+
+
   // Material with nothing stored for its linearized operator: grad u is
   // recomputed from u at every application (storage level 0)
   template <int dim, typename Number, typename Material>
