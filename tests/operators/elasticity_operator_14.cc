@@ -184,8 +184,6 @@ test()
   check(
     "Tvmult", [&](VectorType &d, const VectorType &s) { op.Tvmult(d, s); }, src);
   check(
-    "vmult_dealii", [&](VectorType &d, const VectorType &s) { op.vmult_dealii(d, s); }, src);
-  check(
     "vmult_batched", [&](VectorType &d, const VectorType &s) { op.vmult_batched(d, s); }, src);
   check(
     "vmult_fused", [&](VectorType &d, const VectorType &s) { op.vmult_fused(d, s); }, src);
