@@ -208,7 +208,8 @@ namespace Portable
     // cells_per_batch: the batch of vmult_batched(), vmult_fused() and the
     // benchmark and BK3 kernels; 0 = batched::default_batch_size() for all.
     // constraints: Dirichlet (no entries), hanging nodes, or on a mesh without
-    // them periodicity u_s = u_m on one rank: P^T A P, dst[s] = src[s].
+    // them periodicity u_s = u_m: P^T A P, dst[s] = src[s]. With periodicity
+    // on several ranks overlap_communication_computation is ignored.
     ElasticityOperator(const DoFHandler<dim>           &dof_handler,
                        const AffineConstraints<number> &constraints,
                        const Material                  &material,
@@ -564,7 +565,15 @@ namespace Portable
 
     typename MatrixFree<dim, number>::AdditionalData additional_data;
     additional_data.mapping_update_flags              = update_gradients | update_JxW_values;
-    additional_data.overlap_communication_computation = overlap_communication_computation;
+
+    // MatrixFree finds the cells next to other ranks by their vertices, not
+    // those coupled through the periodicity only: no overlap then
+    periodic_masters    = make_periodic_masters(dof_handler, constraints);
+    const MPI_Comm comm = dof_handler.get_mpi_communicator();
+    additional_data.overlap_communication_computation =
+      overlap_communication_computation &&
+      !(Utilities::MPI::n_mpi_processes(comm) > 1 &&
+        Utilities::MPI::logical_or(!periodic_masters.empty(), comm));
 
     const auto mf = std::make_shared<MatrixFree<dim, number>>();
     mf->reinit(
@@ -572,7 +581,6 @@ namespace Portable
     colored_graph = make_colored_graph<dim>(mf->get_colored_graph());
 
     // before make_cell_loop_data() copies the DoF indices
-    periodic_masters = make_periodic_masters(dof_handler, constraints);
     if (!periodic_masters.empty())
       replace_periodic_slaves(*mf);
     cell_data = Copy::Portable::internal::batched::make_cell_loop_data(*mf);
@@ -594,8 +602,7 @@ namespace Portable
             has_hanging_nodes = true;
       }
     {
-      const MPI_Comm comm = dof_handler.get_mpi_communicator();
-      has_hanging_nodes   = Utilities::MPI::logical_or(has_hanging_nodes, comm);
+      has_hanging_nodes = Utilities::MPI::logical_or(has_hanging_nodes, comm);
       use_dealii_diagonal =
         Utilities::MPI::logical_or(use_dealii_diagonal || has_hanging_nodes, comm);
     }

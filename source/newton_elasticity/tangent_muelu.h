@@ -6,7 +6,7 @@
 // from the element matrices of the level operator or on the host, smoothed
 // aggregation with Chebyshev smoothing and a direct coarse solve,
 // near null space = rigid body modes of the reference configuration, with
-// periodicity (one rank) only the translations. Needs a deal.II with Trilinos
+// periodicity only the translations. Needs a deal.II with Trilinos
 // Tpetra + MueLu. The matrix and MueLu are in AMGNumber (CMake:
 // NEWTON_ELASTICITY_AMG_NUMBER, float needs Tpetra with float), the level
 // vectors in Number (converted at the interface), Material the double material
@@ -250,6 +250,8 @@ private:
   using MultiVector =
     LinearAlgebra::TpetraWrappers::TpetraTypes::MultiVectorType<AMGNumber, MemorySpaceType>;
 
+  const Portable::OperatorInfoBase<dim> &level;
+
   const DoFHandler<dim>              &dof_handler;
   AffineConstraints<AMGNumber>        constraints;
   Material                            material;
@@ -267,6 +269,7 @@ private:
   // (slave, master) of the periodicity of the level, also where the master is
   // prescribed and constraints has no entries for the slave
   std::vector<std::pair<types::global_dof_index, types::global_dof_index>> periodic_pairs;
+  bool has_periodicity = false; // on any rank
 
   MatrixType           matrix;
   AMGType              amg;
@@ -302,7 +305,8 @@ TangentMueLu<dim, Number, Material>::TangentMueLu(const Portable::OperatorInfoBa
                                                   const Material                  &material,
                                                   const Mapping<dim>              &mapping,
                                                   const Quadrature<dim>           &quadrature)
-  : dof_handler(level.get_dof_handler())
+  : level(level)
+  , dof_handler(level.get_dof_handler())
   , material(material)
   , mapping_ptr(mapping.clone())
   , mapping(*mapping_ptr)
@@ -339,7 +343,8 @@ TangentMueLu<dim, Number, Material>::TangentMueLu(const Portable::OperatorInfoBa
   for (const auto i : locally_owned_dofs)
     if (const auto master = level.get_periodic_master(i); master != i)
       periodic_pairs.emplace_back(i, master);
-  if (Utilities::MPI::max(periodic_pairs.size(), comm) > 0)
+  has_periodicity = Utilities::MPI::logical_or(!periodic_pairs.empty(), comm);
+  if (has_periodicity)
     modes.resize(dim);
 }
 
@@ -358,10 +363,18 @@ TangentMueLu<dim, Number, Material>::assemble_on_host(const VectorType &u)
                                                                        comm);
   for (const auto i : locally_owned_dofs)
     u_host(i) = rw(i);
-  // the level operator does not read the slaves; one rank only
-  for (const auto &[slave, master] : periodic_pairs)
-    u_host(slave) = u_host(master);
+  // the level operator does not read the slaves
   u_host.update_ghost_values();
+  if (has_periodicity)
+    {
+      std::vector<double> values;
+      for (const auto &[slave, master] : periodic_pairs)
+        values.push_back(u_host(master));
+      u_host.zero_out_ghost_values();
+      for (std::size_t i = 0; i < periodic_pairs.size(); ++i)
+        u_host(periodic_pairs[i].first) = values[i];
+      u_host.update_ghost_values();
+    }
 
   // 2. K_ij = (grad phi_i, dP(grad u; grad phi_j))
   const FiniteElement<dim> &fe = dof_handler.get_fe();
@@ -442,7 +455,7 @@ TangentMueLu<dim, Number, Material>::setup_cells()
   Kokkos::deep_copy(cell_global_index, global_host);
 
   // an upper bound for the entries of rows of other ranks: per owned cell,
-  // its free DoFs of other ranks times its free DoFs
+  // its free DoFs of other ranks times its free DoFs (masters for slaves)
   {
     std::vector<types::global_dof_index> dof_indices(dof_handler.get_fe().n_dofs_per_cell());
     std::size_t                          capacity = 0;
@@ -451,6 +464,8 @@ TangentMueLu<dim, Number, Material>::setup_cells()
         {
           cell->get_dof_indices(dof_indices);
           unsigned int n_free = 0, n_free_other = 0;
+          for (auto &index : dof_indices)
+            index = level.get_periodic_master(index);
           for (const auto index : dof_indices)
             if (!constraints.is_constrained(index))
               {

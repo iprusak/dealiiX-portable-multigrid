@@ -137,7 +137,7 @@
 // homogeneous deformation of dF_new - r dF_old. Newton stops relative to the
 // first nonzero |R_0| of a step, the same for the whole path. Needs g = 0.
 //
-// --periodic with a mesh file (one rank): u = H X + w with w periodic between
+// --periodic with a mesh file: u = H X + w with w periodic between
 // opposite faces of the bounding box, as BoundaryConditions = Periodic of
 // ExaDG's alveolar_hex, in place of the symmetry conditions. H = F - I of
 // --stretch or --deformation-path, or --gradient=H11,H12,...,H33 (row-major,
@@ -190,11 +190,13 @@
 #include <Kokkos_Core.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -428,8 +430,6 @@ run(const Options &options, const Material &material, const std::string &materia
                          "--stretch-field"));
 
   const MPI_Comm comm = MPI_COMM_WORLD;
-  AssertThrow(!periodic || Utilities::MPI::n_mpi_processes(comm) == 1,
-              ExcMessage("--periodic: one rank only"));
   ConditionalOStream pcout(std::cout, Utilities::MPI::this_mpi_process(comm) == 0);
 
   // the whole run; time_setup: up to the first load step
@@ -471,16 +471,53 @@ run(const Options &options, const Material &material, const std::string &materia
             }
       setup_part.emplace("setup: distributed triangulation");
       tria.copy_triangulation(serial);
+      if (periodic)
+        {
+          // the cells behind a periodic face become ghost cells
+          std::vector<GridTools::PeriodicFacePair<typename Triangulation<dim>::cell_iterator>>
+            face_pairs;
+          for (unsigned int d = 0; d < dim; ++d)
+            GridTools::collect_periodic_faces(tria, 2 * d, 2 * d + 1, d, face_pairs);
+          tria.add_periodicity(face_pairs);
+        }
     }
   tria.refine_global(n_refinements);
 
   // --periodic: the vertex with w = 0
-  unsigned int pinned_vertex = numbers::invalid_unsigned_int;
+  Point<dim> pinned_vertex;
   if (periodic)
     {
-      const Point<dim> point = options.pinned_point ? *options.pinned_point : box.center();
-      pinned_vertex          = GridTools::find_closest_vertex(tria, point);
-      const Point<dim> &x    = tria.get_vertices()[pinned_vertex];
+      // the closest of all ranks, the first one in x, y, z among equal ones
+      const Point<dim> point    = options.pinned_point ? *options.pinned_point : box.center();
+      double           distance = std::numeric_limits<double>::max();
+      const auto       for_each_vertex = [&](const auto &f)
+      {
+        for (const auto &cell : tria.active_cell_iterators())
+          if (cell->is_locally_owned())
+            for (const unsigned int v : cell->vertex_indices())
+              f(cell->vertex(v));
+      };
+      for_each_vertex([&](const Point<dim> &x)
+                      { distance = std::min(distance, x.distance(point)); });
+      distance = Utilities::MPI::min(distance, comm) + 1e-8 * box.side_length(0);
+
+      std::array<double, dim> closest;
+      closest.fill(std::numeric_limits<double>::max());
+      for_each_vertex(
+        [&](const Point<dim> &x)
+        {
+          std::array<double, dim> candidate;
+          for (unsigned int d = 0; d < dim; ++d)
+            candidate[d] = x[d];
+          if (x.distance(point) <= distance)
+            closest = std::min(closest, candidate);
+        });
+      for (const auto &candidate : Utilities::MPI::all_gather(comm, closest))
+        closest = std::min(closest, candidate);
+      for (unsigned int d = 0; d < dim; ++d)
+        pinned_vertex[d] = closest[d];
+
+      const Point<dim> &x = pinned_vertex;
       for (unsigned int d = 0; d < dim; ++d)
         AssertThrow(std::min(x[d] - box.lower_bound(d), box.upper_bound(d) - x[d]) >
                       1e-8 * box.side_length(d),
@@ -517,11 +554,12 @@ run(const Options &options, const Material &material, const std::string &materia
           DoFTools::make_periodicity_constraints(
             level_dof_handler, 2 * d, 2 * d + 1, d, level_constraints);
         for (const auto &cell : level_dof_handler.active_cell_iterators())
-          for (const unsigned int v : cell->vertex_indices())
-            if (cell->vertex_index(v) == pinned_vertex)
-              for (unsigned int c = 0; c < dim; ++c)
-                if (!level_constraints.is_constrained(cell->vertex_dof_index(v, c)))
-                  level_constraints.add_line(cell->vertex_dof_index(v, c));
+          if (!cell->is_artificial())
+            for (const unsigned int v : cell->vertex_indices())
+              if (cell->vertex(v).distance(pinned_vertex) < 1e-10 * box.side_length(0))
+                for (unsigned int c = 0; c < dim; ++c)
+                  if (!level_constraints.is_constrained(cell->vertex_dof_index(v, c)))
+                    level_constraints.add_line(cell->vertex_dof_index(v, c));
       }
     else if (mesh_file.empty())
       VectorTools::interpolate_boundary_values(level_mapping,

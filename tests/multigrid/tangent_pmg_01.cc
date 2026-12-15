@@ -52,6 +52,20 @@ to_device(const Vector<double> &host, const IndexSet &owned, VectorType vec)
 
 
 
+// the owned ones of all ranks
+IndexSet
+collect_prescribed(const IndexSet &prescribed, const IndexSet &owned)
+{
+  IndexSet result(owned.size());
+  for (const auto &indices :
+       Utilities::MPI::all_gather(MPI_COMM_WORLD, (prescribed & owned).get_index_vector()))
+    for (const auto i : indices)
+      result.add_index(i);
+  return result;
+}
+
+
+
 template <int degree>
 void
 test(const unsigned int n_subdivisions,
@@ -59,7 +73,13 @@ test(const unsigned int n_subdivisions,
      const unsigned int max_iterations)
 {
   parallel::distributed::Triangulation<dim> triangulation(MPI_COMM_WORLD);
-  GridGenerator::subdivided_hyper_cube(triangulation, n_subdivisions, 0., 1., true);
+  // refined from 2 or 3 cells per direction: p4est in debug mode checks the
+  // whole coarse mesh for every periodic face
+  const unsigned int n_refinements = (n_subdivisions >= 12) ? 2 : (n_subdivisions >= 4) ? 1 : 0;
+  GridGenerator::subdivided_hyper_cube(
+    triangulation, n_subdivisions >> n_refinements, 0., 1., true);
+  deformed_mesh_test::add_periodicity(triangulation);
+  triangulation.refine_global(n_refinements);
   // of period 1, so that opposite faces stay periodic
   GridTools::transform(
     [](const Point<dim> &p)
@@ -91,6 +111,8 @@ test(const unsigned int n_subdivisions,
     for (const auto &cell : level_dof_handler.active_cell_iterators())
       for (const unsigned int v : cell->vertex_indices())
         {
+          if (cell->is_artificial())
+            continue;
           bool corner = true;
           for (unsigned int d = 0; d < dim; ++d)
             {
@@ -112,7 +134,11 @@ test(const unsigned int n_subdivisions,
   AffineConstraints<double> constraints;
   IndexSet                  prescribed;
   level_setup(dof_handler, constraints, prescribed);
-  AssertDimension(prescribed.n_elements(), dim);
+  const IndexSet owned          = dof_handler.locally_owned_dofs();
+  const IndexSet all_prescribed = collect_prescribed(prescribed, owned);
+  AssertDimension(all_prescribed.n_elements(), dim);
+  const AffineConstraints<double> all_constraints =
+    deformed_mesh_test::gather_constraints(constraints, owned);
 
   Tensor<2, dim> H;
   for (unsigned int i = 0; i < dim; ++i)
@@ -136,13 +162,14 @@ test(const unsigned int n_subdivisions,
   fine_level.set_macroscopic_gradient(H);
   pmg.set_macroscopic_gradient(H);
 
-  const IndexSet owned = dof_handler.locally_owned_dofs();
   Vector<double> w(dof_handler.n_dofs()), b(dof_handler.n_dofs());
   for (unsigned int i = 0; i < w.size(); ++i)
     {
       // large at the slaves: the tangent is useless if anything reads them
-      w[i] = (constraints.is_constrained(i) ? 3. : 0.01 / n_subdivisions) * std::sin(1.3 * i);
-      b[i] = (constraints.is_constrained(i) || prescribed.is_element(i)) ? 0. : std::cos(0.7 * i);
+      w[i] = (all_constraints.is_constrained(i) ? 3. : 0.01 / n_subdivisions) * std::sin(1.3 * i);
+      b[i] = (all_constraints.is_constrained(i) || all_prescribed.is_element(i)) ?
+               0. :
+               std::cos(0.7 * i);
     }
   VectorType w_device, x_device, residual_device;
   fine_level.initialize_dof_vector(w_device);
@@ -173,9 +200,10 @@ test(const unsigned int n_subdivisions,
   Vector<double> x(dof_handler.n_dofs());
   for (const auto i : owned)
     x[i] = rw(i);
+  Utilities::MPI::sum(x, MPI_COMM_WORLD, x);
   // the values of the masters at the slaves
-  constraints.distribute(x);
-  constraints.distribute(w);
+  all_constraints.distribute(x);
+  all_constraints.distribute(w);
 
   const MappingQ<dim> mapping(degree);
   const QGauss<dim>   quadrature(degree + 1);
@@ -186,6 +214,8 @@ test(const unsigned int n_subdivisions,
   Vector<double>                       a_x(dof_handler.n_dofs());
   for (const auto &cell : dof_handler.active_cell_iterators())
     {
+      if (!cell->is_locally_owned())
+        continue;
       fe_values.reinit(cell);
       cell->get_dof_indices(indices);
       fe_values[displacement].get_function_gradients(w, grad_w);
@@ -204,9 +234,10 @@ test(const unsigned int n_subdivisions,
               scalar_product(dP, fe_values[displacement].gradient(i, q)) * fe_values.JxW(q);
         }
     }
-  constraints.condense(a_x);
-  constraints.set_zero(a_x);
-  for (const auto i : prescribed)
+  Utilities::MPI::sum(a_x, MPI_COMM_WORLD, a_x);
+  all_constraints.condense(a_x);
+  all_constraints.set_zero(a_x);
+  for (const auto i : all_prescribed)
     a_x[i] = 0.;
 
   a_x -= b;

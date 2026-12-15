@@ -141,6 +141,7 @@ to_host(const DeviceVectorType<Number> &vec, const IndexSet &owned)
   Vector<double> host(owned.size());
   for (const auto i : owned)
     host[i] = rw(i);
+  Utilities::MPI::sum(host, MPI_COMM_WORLD, host);
   return host;
 }
 
@@ -196,6 +197,7 @@ test(const std::string &name,
       return q;
     },
     triangulation);
+  add_periodicity(triangulation);
 
   const FESystem<dim> fe(FE_Q<dim>{fe_degree}, dim);
   const MappingQ<dim> mapping(fe_degree);
@@ -210,11 +212,12 @@ test(const std::string &name,
   for (unsigned int d = 0; d < dim; ++d)
     centre[d] = 0.5;
   for (const auto &cell : dof_handler.active_cell_iterators())
-    for (const unsigned int v : cell->vertex_indices())
-      if (cell->vertex(v).distance(centre) < 1e-12)
-        for (unsigned int c = 0; c < dim; ++c)
-          if (!constraints.is_constrained(cell->vertex_dof_index(v, c)))
-            constraints.add_line(cell->vertex_dof_index(v, c));
+    if (!cell->is_artificial())
+      for (const unsigned int v : cell->vertex_indices())
+        if (cell->vertex(v).distance(centre) < 1e-12)
+          for (unsigned int c = 0; c < dim; ++c)
+            if (!constraints.is_constrained(cell->vertex_dof_index(v, c)))
+              constraints.add_line(cell->vertex_dof_index(v, c));
   AffineConstraints<Number> periodicity(owned, relevant);
   for (unsigned int d = 0; d < dim; ++d)
     DoFTools::make_periodicity_constraints(dof_handler, 2 * d, 2 * d + 1, d, periodicity);
@@ -224,6 +227,9 @@ test(const std::string &name,
 
   AffineConstraints<Number> none(owned, relevant);
   none.close();
+
+  // for the reference: complete on every rank
+  const AffineConstraints<double> all_constraints = gather_constraints(constraints, owned);
 
   // non-symmetric, J > 0 with the w below
   Tensor<2, dim> H;
@@ -252,7 +258,7 @@ test(const std::string &name,
   const auto expand = [&](const VectorType &x)
   {
     Vector<double> host = to_host(x, owned);
-    constraints.distribute(host);
+    all_constraints.distribute(host);
     VectorType expanded;
     op.initialize_dof_vector(expanded);
     to_device(host, owned, expanded);
@@ -262,7 +268,7 @@ test(const std::string &name,
   {
     Vector<double>       host   = to_host(y, owned);
     const Vector<double> x_host = to_host(x, owned);
-    constraints.condense(host);
+    all_constraints.condense(host);
     for (const auto i : owned)
       if (constraints.is_constrained(i))
         host[i] = x_host[i];
@@ -351,6 +357,8 @@ test(const std::string &name,
     Vector<double>                   sums(dim * dim + 2);
     for (const auto &cell : dof_handler.active_cell_iterators())
       {
+        if (!cell->is_locally_owned())
+          continue;
         fe_values.reinit(cell);
         fe_values[displacement].get_function_gradients(w_host, grad_w);
         for (const unsigned int q : fe_values.quadrature_point_indices())
@@ -364,6 +372,7 @@ test(const std::string &name,
               determinant(deformation_3d<dim>(grad_w[q] + H)) * fe_values.JxW(q);
           }
       }
+    Utilities::MPI::sum(sums, MPI_COMM_WORLD, sums);
     const auto result  = op.integrate_stress(w);
     double     error_p = 0., norm_p = 0.;
     for (unsigned int k = 0; k < dim * dim; ++k)
@@ -400,7 +409,7 @@ test(const std::string &name,
       VectorType                             unit, column;
       op.initialize_dof_vector(unit);
       op.initialize_dof_vector(column);
-      for (const auto i : owned)
+      for (types::global_dof_index i = 0; i < dof_handler.n_dofs(); ++i)
         {
           LinearAlgebra::ReadWriteVector<Number> rw_unit(owned);
           for (const auto j : owned)
@@ -409,7 +418,8 @@ test(const std::string &name,
           reference_linearized(unit, column);
           LinearAlgebra::ReadWriteVector<Number> rw_column(owned);
           rw_column.import_elements(column, VectorOperation::insert);
-          rw_diagonal(i) = rw_column(i);
+          if (owned.is_element(i))
+            rw_diagonal(i) = rw_column(i);
         }
       ref.import_elements(rw_diagonal, VectorOperation::insert);
       check(

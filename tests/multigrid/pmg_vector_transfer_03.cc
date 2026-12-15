@@ -4,21 +4,21 @@
 // operators (as in TangentPMG): every third periodic master is prescribed, so
 // that its slaves have no entries left. src is not periodic, and not zero on
 // the fixed DoFs. On the host, without the class: P = the coarse function
-// expanded by AffineConstraints::distribute(), FETools::interpolate() into the
-// fine space, 0 on the constrained fine DoFs.
+// expanded by AffineConstraints::distribute() and interpolated cell by cell
+// (FiniteElement::get_interpolation_matrix()) into the fine space, 0 on the constrained fine DoFs.
 // - prolongate_and_add() against P u
 // - restrict_and_add() against P^T v, column by column from unit vectors
-// - interpolate() against FETools::interpolate() of the fine function with the
+// - interpolate() against the interpolation of the fine function with the
 //   values of the masters, prescribed ones included, at their slaves
 
 #include <deal.II/dofs/dof_tools.h>
 
 #include <deal.II/fe/fe_q.h>
 #include <deal.II/fe/fe_system.h>
-#include <deal.II/fe/fe_tools.h>
 
 #include <deal.II/grid/grid_generator.h>
 
+#include <deal.II/lac/full_matrix.h>
 #include <deal.II/lac/vector.h>
 
 #include <set>
@@ -44,6 +44,7 @@ to_host(const VectorType &vec, const IndexSet &owned)
   Vector<double> host(owned.size());
   for (const auto i : owned)
     host[i] = rw(i);
+  Utilities::MPI::sum(host, MPI_COMM_WORLD, host);
   return host;
 }
 
@@ -77,7 +78,7 @@ make_constraints(const DoFHandler<dim>     &dof_handler,
 
   for (const auto &cell : dof_handler.active_cell_iterators())
     for (const unsigned int v : cell->vertex_indices())
-      if (cell->vertex(v).norm() < 1e-12)
+      if (!cell->is_artificial() && cell->vertex(v).norm() < 1e-12)
         for (unsigned int c = 0; c < dim; ++c)
           {
             const types::global_dof_index i = cell->vertex_dof_index(v, c);
@@ -89,16 +90,48 @@ make_constraints(const DoFHandler<dim>     &dof_handler,
   constraints.close();
 
   std::set<types::global_dof_index> masters;
-  for (const auto &line : constraints.get_lines())
+  const AffineConstraints<double>   all_constraints = gather_constraints(constraints, owned);
+  for (const auto &line : all_constraints.get_lines())
     if (!line.entries.empty())
       masters.insert(line.entries[0].first);
   transfer_constraints.reinit(owned, relevant);
   transfer_constraints.merge(constraints);
   unsigned int counter = 0;
   for (const auto master : masters)
-    if (counter++ % 3 == 0)
+    if (counter++ % 3 == 0 && relevant.is_element(master))
       transfer_constraints.add_line(master);
   transfer_constraints.close();
+}
+
+
+
+// the nodal interpolation of u from dof_handler_1 to dof_handler_2
+template <int dim>
+Vector<double>
+interpolate(const DoFHandler<dim> &dof_handler_1,
+            const Vector<double>  &u,
+            const DoFHandler<dim> &dof_handler_2)
+{
+  const FiniteElement<dim> &fe_1 = dof_handler_1.get_fe(), &fe_2 = dof_handler_2.get_fe();
+  FullMatrix<double>        matrix(fe_2.n_dofs_per_cell(), fe_1.n_dofs_per_cell());
+  fe_2.get_interpolation_matrix(fe_1, matrix);
+  const IndexSet                       owned = dof_handler_2.locally_owned_dofs();
+  Vector<double>                       result(dof_handler_2.n_dofs());
+  Vector<double>                       u_1(fe_1.n_dofs_per_cell()), u_2(fe_2.n_dofs_per_cell());
+  std::vector<types::global_dof_index> indices_1(u_1.size()), indices_2(u_2.size());
+  for (const auto &cell : dof_handler_1.active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        cell->get_dof_indices(indices_1);
+        cell->as_dof_handler_iterator(dof_handler_2)->get_dof_indices(indices_2);
+        u.extract_subvector_to(indices_1.begin(), indices_1.end(), u_1.begin());
+        matrix.vmult(u_2, u_1);
+        for (unsigned int i = 0; i < indices_2.size(); ++i)
+          if (owned.is_element(indices_2[i]))
+            result[indices_2[i]] = u_2[i];
+      }
+  Utilities::MPI::sum(result, MPI_COMM_WORLD, result);
+  return result;
 }
 
 
@@ -113,6 +146,7 @@ test(const unsigned int n_subdivisions)
 
   parallel::distributed::Triangulation<dim> triangulation(MPI_COMM_WORLD);
   GridGenerator::subdivided_hyper_cube(triangulation, n_subdivisions, 0., 1., true);
+  add_periodicity(triangulation);
 
   const FESystem<dim> fe_coarse(FE_Q<dim>{p_coarse}, dim), fe_fine(FE_Q<dim>{p_fine}, dim);
   DoFHandler<dim>     dof_handler_coarse(triangulation), dof_handler_fine(triangulation);
@@ -122,19 +156,24 @@ test(const unsigned int n_subdivisions)
   const IndexSet owned_fine   = dof_handler_fine.locally_owned_dofs();
 
   AffineConstraints<Number> periodicity_coarse, constraints_coarse, transfer_coarse;
-  AffineConstraints<Number> periodicity_fine, constraints_fine, transfer_fine, none;
+  AffineConstraints<Number> periodicity_fine, constraints_fine, transfer_fine;
   make_constraints(dof_handler_coarse, periodicity_coarse, constraints_coarse, transfer_coarse);
   make_constraints(dof_handler_fine, periodicity_fine, constraints_fine, transfer_fine);
-  none.close();
+  // complete on every rank, for the reference
+  const auto all_coarse    = gather_constraints(transfer_coarse, owned_coarse);
+  const auto all_fine      = gather_constraints(transfer_fine, owned_fine);
+  const auto all_fine_op   = gather_constraints(constraints_fine, owned_fine);
+  const auto n_constraints = [](const auto &constraints, const IndexSet &owned)
+  { return gather_constraints(constraints, owned).n_constraints(); };
 
   deallog << "n_dofs coarse = " << dof_handler_coarse.n_dofs()
           << ", fine = " << dof_handler_fine.n_dofs()
-          << ", periodic slaves coarse = " << periodicity_coarse.n_constraints()
-          << ", fine = " << periodicity_fine.n_constraints()
-          << ", constrained coarse = " << constraints_coarse.n_constraints()
-          << ", fine = " << constraints_fine.n_constraints()
-          << ", with prescribed coarse = " << transfer_coarse.n_constraints()
-          << ", fine = " << transfer_fine.n_constraints() << std::endl;
+          << ", periodic slaves coarse = " << n_constraints(periodicity_coarse, owned_coarse)
+          << ", fine = " << n_constraints(periodicity_fine, owned_fine)
+          << ", constrained coarse = " << n_constraints(constraints_coarse, owned_coarse)
+          << ", fine = " << all_fine_op.n_constraints()
+          << ", with prescribed coarse = " << all_coarse.n_constraints()
+          << ", fine = " << all_fine.n_constraints() << std::endl;
 
   const Material                                                      material{};
   const Portable::ElasticityOperator<dim, p_coarse, Number, Material> op_coarse(dof_handler_coarse,
@@ -160,10 +199,9 @@ test(const unsigned int n_subdivisions)
 
   const auto prolongate = [&](Vector<double> u)
   {
-    transfer_coarse.distribute(u);
-    Vector<double> result(dof_handler_fine.n_dofs());
-    FETools::interpolate(dof_handler_coarse, u, dof_handler_fine, none, result);
-    transfer_fine.set_zero(result);
+    all_coarse.distribute(u);
+    Vector<double> result = interpolate(dof_handler_coarse, u, dof_handler_fine);
+    all_fine.set_zero(result);
     return result;
   };
 
@@ -178,7 +216,7 @@ test(const unsigned int n_subdivisions)
   {
     Vector<double> reference(dof_handler_coarse.n_dofs());
     for (unsigned int j = 0; j < reference.size(); ++j)
-      if (!transfer_coarse.is_constrained(j))
+      if (!all_coarse.is_constrained(j))
         {
           Vector<double> unit(reference.size());
           unit[j]      = 1.;
@@ -193,11 +231,10 @@ test(const unsigned int n_subdivisions)
 
   {
     Vector<double> periodic = v;
-    for (const auto &line : constraints_fine.get_lines())
+    for (const auto &line : all_fine_op.get_lines())
       if (!line.entries.empty())
         periodic[line.index] = v[line.entries[0].first];
-    Vector<double> reference(dof_handler_coarse.n_dofs());
-    FETools::interpolate(dof_handler_fine, periodic, dof_handler_coarse, none, reference);
+    const Vector<double> reference = interpolate(dof_handler_fine, periodic, dof_handler_coarse);
     transfer.interpolate(result_coarse, fine);
     report("interpolate",
            relative_difference(to_host(result_coarse, owned_coarse), reference),

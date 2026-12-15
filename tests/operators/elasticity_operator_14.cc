@@ -35,6 +35,7 @@ to_host(const DeviceVectorType<Number> &vec, const IndexSet &owned)
   Vector<double> host(owned.size());
   for (const auto i : owned)
     host[i] = rw(i);
+  Utilities::MPI::sum(host, MPI_COMM_WORLD, host);
   return host;
 }
 
@@ -86,6 +87,7 @@ test()
       return q;
     },
     triangulation);
+  add_periodicity(triangulation);
 
   const FESystem<dim> fe(FE_Q<dim>{fe_degree}, dim);
   const MappingQ<dim> mapping(fe_degree);
@@ -101,11 +103,12 @@ test()
   for (unsigned int d = 0; d < dim; ++d)
     centre[d] = 0.5;
   for (const auto &cell : dof_handler.active_cell_iterators())
-    for (const unsigned int v : cell->vertex_indices())
-      if (cell->vertex(v).distance(centre) < 1e-12)
-        for (unsigned int c = 0; c < dim; ++c)
-          if (!constraints.is_constrained(cell->vertex_dof_index(v, c)))
-            constraints.add_line(cell->vertex_dof_index(v, c));
+    if (!cell->is_artificial())
+      for (const unsigned int v : cell->vertex_indices())
+        if (cell->vertex(v).distance(centre) < 1e-12)
+          for (unsigned int c = 0; c < dim; ++c)
+            if (!constraints.is_constrained(cell->vertex_dof_index(v, c)))
+              constraints.add_line(cell->vertex_dof_index(v, c));
   AffineConstraints<Number> periodicity(owned, relevant);
   for (unsigned int d = 0; d < dim; ++d)
     DoFTools::make_periodicity_constraints(dof_handler, 2 * d, 2 * d + 1, d, periodicity);
@@ -116,11 +119,19 @@ test()
   AffineConstraints<Number> none(owned, relevant);
   none.close();
 
+  // for the reference: complete on every rank
+  const AffineConstraints<double> all_constraints = gather_constraints(constraints, owned);
+
   deallog << "n_dofs = " << dof_handler.n_dofs()
-          << ", periodic slaves = " << periodicity.n_constraints()
-          << ", constrained = " << constraints.n_constraints() << std::endl;
+          << ", periodic slaves = " << gather_constraints(periodicity, owned).n_constraints()
+          << ", constrained = " << all_constraints.n_constraints() << std::endl;
 
   Operator    op(dof_handler, constraints, Linear{lambda, mu}, false);
+  // ignored on several ranks; on one rank deal.II may not allow it
+  Operator    op_overlap(dof_handler,
+                      constraints,
+                      Linear{lambda, mu},
+                      Utilities::MPI::n_mpi_processes(MPI_COMM_WORLD) > 1);
   OperatorSVK op_svk(dof_handler, constraints, SVK{lambda, mu}, false);
 
   VectorType src, du, dst, full, ref, diag_full, diag_ref;
@@ -138,7 +149,7 @@ test()
   const auto expand = [&](const VectorType &x)
   {
     Vector<double> host = to_host(x, owned);
-    constraints.distribute(host);
+    all_constraints.distribute(host);
     VectorType expanded;
     op.initialize_dof_vector(expanded);
     to_device(host, owned, expanded);
@@ -149,7 +160,7 @@ test()
   {
     Vector<double>       host   = to_host(y, owned);
     const Vector<double> x_host = to_host(x, owned);
-    constraints.condense(host);
+    all_constraints.condense(host);
     for (const auto i : owned)
       if (constraints.is_constrained(i))
         host[i] = x_host[i];
@@ -187,6 +198,18 @@ test()
     "vmult_batched", [&](VectorType &d, const VectorType &s) { op.vmult_batched(d, s); }, src);
   check(
     "vmult_fused", [&](VectorType &d, const VectorType &s) { op.vmult_fused(d, s); }, src);
+  check(
+    "vmult_batched, overlap requested",
+    [&](VectorType &d, const VectorType &s)
+    {
+      VectorType d_overlap, s_overlap;
+      op_overlap.initialize_dof_vector(d_overlap);
+      op_overlap.initialize_dof_vector(s_overlap);
+      s_overlap.copy_locally_owned_data_from(s);
+      op_overlap.vmult_batched(d_overlap, s_overlap);
+      d.copy_locally_owned_data_from(d_overlap);
+    },
+    src);
   if constexpr (dim == 3)
     {
       check(
