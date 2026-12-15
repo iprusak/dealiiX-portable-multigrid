@@ -10,6 +10,7 @@
 
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #include "kernels/portable_symmetric_eigenbasis.h"
 
@@ -993,6 +994,33 @@ namespace Portable
 
 
 
+  // Material has the macroscopic gradient H of AffineGradientMaterial
+  template <typename Material, typename = void>
+  struct HasMacroscopicGradient : std::false_type
+  {};
+
+  template <typename Material>
+  struct HasMacroscopicGradient<Material, std::void_t<decltype(std::declval<Material &>().H)>>
+    : std::true_type
+  {};
+
+  // the gradient of the whole displacement: grad_u, + H if the material has it
+  template <int dim, typename Number, typename Material>
+  DEAL_II_HOST_DEVICE Tensor<2, dim, Number>
+  total_gradient(const Material &material, const Tensor<2, dim, Number> &grad_u)
+  {
+    if constexpr (HasMacroscopicGradient<Material>::value)
+      {
+        return grad_u + material.H;
+      }
+    else
+      {
+        return grad_u;
+      }
+  }
+
+
+
   // Material with nothing stored for its linearized operator: grad u is
   // recomputed from u at every application (storage level 0)
   template <int dim, typename Number, typename Material>
@@ -1223,7 +1251,7 @@ namespace Portable
 
           const Tensor<2, dim, Number> grad_u = fe_eval.get_gradient(q_point);
           const Tensor<2, dim, Number> P      = material.stress(grad_u);
-          Tensor<2, dim, Number>       F      = grad_u;
+          Tensor<2, dim, Number>       F      = total_gradient(material, grad_u);
           for (unsigned int d = 0; d < dim; ++d)
             F[d][d] += Number(1.);
 

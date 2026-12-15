@@ -5,7 +5,7 @@
 // the slaves, which nothing may read. CG with one V-cycle as the
 // preconditioner: the solution is checked with the tangent of an FEValues loop
 // between AffineConstraints::distribute() and condense(), the iterations
-// against a bound.
+// against a bound. H is set after the setup (set_macroscopic_gradient()).
 
 #include <deal.II/base/quadrature_lib.h>
 
@@ -118,7 +118,8 @@ test(const unsigned int n_subdivisions,
   for (unsigned int i = 0; i < dim; ++i)
     for (unsigned int j = 0; j < dim; ++j)
       H[i][j] = (i == j) ? 0.1 / (1. + i) : 0.02 * (1. + i - 2. * j);
-  const Material material(Portable::SaintVenantKirchhoffMaterial<dim, double>{1.7, 0.6}, H);
+  const Material material(Portable::SaintVenantKirchhoffMaterial<dim, double>{1.7, 0.6},
+                          Tensor<2, dim>());
 
   using FineLevel = Portable::ElasticityTangentLevelOperator<dim, degree, double, Material>;
   FineLevel                         fine_level(dof_handler, constraints, material, prescribed);
@@ -132,6 +133,8 @@ test(const unsigned int n_subdivisions,
                                         1e-6,
                                         CoarseSolver::amg_vcycle);
   pmg.set_coarse_assembly(assembly);
+  fine_level.set_macroscopic_gradient(H);
+  pmg.set_macroscopic_gradient(H);
 
   const IndexSet owned = dof_handler.locally_owned_dofs();
   Vector<double> w(dof_handler.n_dofs()), b(dof_handler.n_dofs());

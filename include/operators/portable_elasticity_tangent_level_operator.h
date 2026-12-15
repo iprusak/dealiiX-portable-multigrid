@@ -62,6 +62,10 @@ namespace Portable
       linearization_point = &u;
     }
 
+    // ElasticityOperator::set_macroscopic_gradient(), before linearize()
+    void
+    set_macroscopic_gradient(const Tensor<2, dim> &H);
+
     Operator &
     get_operator();
 
@@ -203,6 +207,16 @@ namespace Portable
   {
     op.evaluate_residual_and_linearize(tmp, u);
     linearization_point = &u;
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material>
+  void
+  ElasticityTangentLevelOperator<dim, fe_degree, number, Material>::set_macroscopic_gradient(
+    const Tensor<2, dim> &H)
+  {
+    op.set_macroscopic_gradient(H);
   }
 
 

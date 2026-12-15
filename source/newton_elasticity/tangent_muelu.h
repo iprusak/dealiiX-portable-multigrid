@@ -221,6 +221,13 @@ public:
   // "sublist>name=value"; value: true, false, an integer, a number or a string
   std::vector<std::string> extra_parameters;
 
+  // for an AffineGradientMaterial, before rebuild()
+  void
+  set_macroscopic_gradient(const Tensor<2, dim> &H)
+  {
+    material.H = H;
+  }
+
   // assemble the tangent at u and set up the hierarchy
   void
   rebuild(const VectorType &u);
@@ -245,7 +252,7 @@ private:
 
   const DoFHandler<dim>              &dof_handler;
   AffineConstraints<AMGNumber>        constraints;
-  const Material                      material;
+  Material                            material;
   const std::unique_ptr<Mapping<dim>> mapping_ptr;
   const Mapping<dim>                 &mapping;
   const Quadrature<dim>               quadrature;

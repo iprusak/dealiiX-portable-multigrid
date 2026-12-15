@@ -269,6 +269,11 @@ namespace Portable
     void
     add_linearized_matrix(const MatrixAccess &matrix) const;
 
+    // for an AffineGradientMaterial: H of all later calls. The linearization
+    // data stored with the old H stay until evaluate_residual_and_linearize().
+    void
+    set_macroscopic_gradient(const Tensor<2, dim> &H);
+
     // the integrals over the domain of P = material.stress(grad u)
     // (row-major, dim * dim numbers), of 1 and of det(F), summed over the
     // ranks: for volume averages such as the macroscopic stress
@@ -772,6 +777,26 @@ namespace Portable
                                                  unused_dst,
                                                  requested_batch_size);
     Kokkos::fence();
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  void
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::set_macroscopic_gradient(
+    const Tensor<2, dim> &H)
+  {
+    static_assert(HasMacroscopicGradient<Material>::value, "needs an AffineGradientMaterial");
+    material.H = H;
+    if constexpr (has_benchmark_kernel)
+      {
+        for (auto &kernel : benchmark_kernels)
+          kernel.set_stress(benchmark_stress());
+        for (auto &kernel : bk3_kernels)
+          kernel.set_stress(benchmark_stress());
+        for (auto &kernel : portable_kernels)
+          kernel.set_stress(benchmark_stress());
+      }
   }
 
 

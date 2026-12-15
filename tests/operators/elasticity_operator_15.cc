@@ -4,12 +4,16 @@
 // (alpha1, alpha2) = (2, -2) (Mooney-Rivlin, closed form of
 // elasticity_operator_09): the residual, the linearized operator (stored,
 // fused, recomputed) and its diagonal against the CPU FEValues reference
-// with P(grad w + H) between AffineConstraints::distribute() and condense().
+// with P(grad w + H) between AffineConstraints::distribute() and condense();
+// vmult*() (the residual) and integrate_stress(), with the volume of F =
+// I + H + grad w. The operators are set up with another H, replaced by
+// set_macroscopic_gradient().
 
 #include <deal.II/dofs/dof_tools.h>
 
 #include <deal.II/fe/fe_q.h>
 #include <deal.II/fe/fe_system.h>
+#include <deal.II/fe/fe_values.h>
 #include <deal.II/fe/mapping_q.h>
 
 #include <deal.II/grid/grid_generator.h>
@@ -227,9 +231,11 @@ test(const std::string &name,
     for (unsigned int j = 0; j < dim; ++j)
       H[i][j] = (i == j) ? 0.08 - 0.05 * i : 0.03 * (i + 1) - 0.02 * j;
 
-  const Material material(base, H);
+  const Material material(base, -2. * H);
   Operator       op(dof_handler, constraints, material, false);
   OperatorR0     op_recomputed(dof_handler, constraints, Recomputed(material), false);
+  op.set_macroscopic_gradient(H);
+  op_recomputed.set_macroscopic_gradient(H);
 
   VectorType w, dw, dst, full, ref;
   for (VectorType *vec : {&w, &dw, &dst, &full, &ref})
@@ -318,6 +324,59 @@ test(const std::string &name,
     "evaluate_residual_and_linearize_fused",
     [&](VectorType &d, const VectorType &s) { op.evaluate_residual_and_linearize_fused(d, s); },
     w);
+
+  check(
+    "vmult_batched", [&](VectorType &d, const VectorType &s) { op.vmult_batched(d, s); }, w);
+  check(
+    "vmult_fused", [&](VectorType &d, const VectorType &s) { op.vmult_fused(d, s); }, w);
+  if constexpr (dim == 3)
+    {
+      check(
+        "vmult_benchmark",
+        [&](VectorType &d, const VectorType &s) { op.vmult_benchmark(d, s); },
+        w);
+      check(
+        "vmult_bk3", [&](VectorType &d, const VectorType &s) { op.vmult_bk3(d, s); }, w);
+      check(
+        "vmult_portable", [&](VectorType &d, const VectorType &s) { op.vmult_portable(d, s); }, w);
+    }
+
+  // the integrals of P, 1 and det(F)
+  {
+    const Vector<double> w_host = to_host(w_full, owned);
+    const QGauss<dim>    quadrature(n_q_points_1d);
+    FEValues<dim>        fe_values(mapping, fe, quadrature, update_gradients | update_JxW_values);
+    const FEValuesExtractors::Vector displacement(0);
+    std::vector<Tensor<2, dim>>      grad_w(quadrature.size());
+    Vector<double>                   sums(dim * dim + 2);
+    for (const auto &cell : dof_handler.active_cell_iterators())
+      {
+        fe_values.reinit(cell);
+        fe_values[displacement].get_function_gradients(w_host, grad_w);
+        for (const unsigned int q : fe_values.quadrature_point_indices())
+          {
+            const Tensor<2, dim> P = stress(grad_w[q] + H);
+            for (unsigned int i = 0; i < dim; ++i)
+              for (unsigned int j = 0; j < dim; ++j)
+                sums[i * dim + j] += P[i][j] * fe_values.JxW(q);
+            sums[dim * dim] += fe_values.JxW(q);
+            sums[dim * dim + 1] +=
+              determinant(deformation_3d<dim>(grad_w[q] + H)) * fe_values.JxW(q);
+          }
+      }
+    const auto result  = op.integrate_stress(w);
+    double     error_p = 0., norm_p = 0.;
+    for (unsigned int k = 0; k < dim * dim; ++k)
+      {
+        error_p += (result[k] - sums[k]) * (result[k] - sums[k]);
+        norm_p += sums[k] * sums[k];
+      }
+    report("integrate_stress, P", std::sqrt(error_p / norm_p), tolerance);
+    report("integrate_stress, volumes",
+           std::max(std::abs(result[dim * dim] - sums[dim * dim]),
+                    std::abs(result[dim * dim + 1] - sums[dim * dim + 1])),
+           tolerance);
+  }
 
   // the operator linearized at w
   reference_linearized(dw, ref);
