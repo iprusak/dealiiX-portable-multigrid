@@ -1,7 +1,7 @@
 // Portable::AffineGradientMaterial: the operators of u = H X + w for a
-// constant, non-symmetric H, acting on the periodic w (apply_periodicity(),
-// the periodic box of elasticity_operator_14). Saint Venant-Kirchhoff and
-// Ogden with (alpha1, alpha2) = (2, -2) (Mooney-Rivlin, closed form of
+// constant, non-symmetric H, acting on the periodic w (the periodic box of
+// elasticity_operator_14). Saint Venant-Kirchhoff and Ogden with
+// (alpha1, alpha2) = (2, -2) (Mooney-Rivlin, closed form of
 // elasticity_operator_09): the residual, the linearized operator (stored,
 // fused, recomputed) and its diagonal against the CPU FEValues reference
 // with P(grad w + H) between AffineConstraints::distribute() and condense().
@@ -229,9 +229,7 @@ test(const std::string &name,
 
   const Material material(base, H);
   Operator       op(dof_handler, constraints, material, false);
-  op.apply_periodicity(periodicity);
-  OperatorR0 op_recomputed(dof_handler, constraints, Recomputed(material), false);
-  op_recomputed.apply_periodicity(periodicity);
+  OperatorR0     op_recomputed(dof_handler, constraints, Recomputed(material), false);
 
   VectorType w, dw, dst, full, ref;
   for (VectorType *vec : {&w, &dw, &dst, &full, &ref})

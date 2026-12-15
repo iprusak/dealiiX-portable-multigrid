@@ -1,5 +1,5 @@
-// Portable::ElasticityOperator::apply_periodicity() on a box whose vertices
-// are moved by a displacement of period 1 in every coordinate (opposite faces
+// Portable::ElasticityOperator with periodicity constraints on a box whose
+// vertices are moved by a displacement of period 1 in every coordinate (opposite faces
 // stay translates of each other), periodic in all directions, with the
 // centre vertex pinned. Linear elasticity (all vmult variants and the
 // diagonal) and the Saint Venant-Kirchhoff residual and its linearization
@@ -120,10 +120,8 @@ test()
           << ", periodic slaves = " << periodicity.n_constraints()
           << ", constrained = " << constraints.n_constraints() << std::endl;
 
-  Operator op(dof_handler, constraints, Linear{lambda, mu}, false);
-  op.apply_periodicity(periodicity);
+  Operator    op(dof_handler, constraints, Linear{lambda, mu}, false);
   OperatorSVK op_svk(dof_handler, constraints, SVK{lambda, mu}, false);
-  op_svk.apply_periodicity(periodicity);
 
   VectorType src, du, dst, full, ref, diag_full, diag_ref;
   for (VectorType *vec : {&src, &du, &dst, &full, &ref, &diag_full, &diag_ref})

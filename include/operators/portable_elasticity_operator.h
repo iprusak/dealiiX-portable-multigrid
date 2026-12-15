@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "base/portable_laplace_operator_base.h"
@@ -172,20 +173,14 @@ namespace Portable
     using VectorType = LinearAlgebra::distributed::Vector<number, MemorySpace::Default>;
 
     // cells_per_batch: the batch of vmult_batched(), vmult_fused() and the
-    // benchmark and BK3 kernels; 0 = batched::default_batch_size() for all
+    // benchmark and BK3 kernels; 0 = batched::default_batch_size() for all.
+    // constraints: Dirichlet (no entries), hanging nodes, or on a mesh without
+    // them periodicity u_s = u_m on one rank: P^T A P, dst[s] = src[s].
     ElasticityOperator(const DoFHandler<dim>           &dof_handler,
                        const AffineConstraints<number> &constraints,
                        const Material                  &material,
                        const bool                       overlap_communication_computation,
                        const unsigned int               cells_per_batch = 0);
-
-    // Periodicity u_s = u_m: periodicity holds such lines (one entry of
-    // weight 1, no inhomogeneity), which must also be in the constraints
-    // given to the constructor. Each slave s in the local_to_global maps is
-    // replaced by its master m, so that all kernels apply P^T A P; MatrixFree
-    // keeps s in its constrained DoFs (dst[s] = src[s]). One rank only.
-    void
-    apply_periodicity(const AffineConstraints<number> &periodicity);
 
     void
     vmult(VectorType &dst, const VectorType &src) const override;
@@ -353,6 +348,9 @@ namespace Portable
     bool
     use_overlap_communication_computation() const override;
 
+    types::global_dof_index
+    get_periodic_master(const types::global_dof_index dof) const override;
+
     // cells per batch on color 0 (vmult_dealii(): 1)
     unsigned int
     cells_per_batch_batched() const;
@@ -466,6 +464,13 @@ namespace Portable
     // vmult_benchmark() and the BK3 kernels do not support them
     bool has_hanging_nodes = false;
 
+    // each slave s in the local_to_global maps of matrix_free becomes its
+    // master, for all kernels; s stays one of its constrained DoFs
+    void
+    replace_periodic_slaves();
+
+    std::unordered_map<types::global_dof_index, types::global_dof_index> periodic_masters;
+
     // true if no cell on any rank has hanging-node constraints (collective)
     bool
     conforming_on_all_ranks() const;
@@ -522,6 +527,9 @@ namespace Portable
     matrix_free.reinit(
       mapping, dof_handler, constraints, QGauss<1>(n_q_points_1d), additional_data);
     colored_graph = make_colored_graph<dim>(matrix_free.get_colored_graph());
+    periodic_masters = make_periodic_masters(dof_handler, constraints);
+    if (!periodic_masters.empty())
+      replace_periodic_slaves();
     for (unsigned int color = 0; color < colored_graph.size(); ++color)
       n_q_points_total += static_cast<std::size_t>(matrix_free.get_data(color).n_cells) *
                           Utilities::pow(n_q_points_1d, dim);
@@ -564,13 +572,9 @@ namespace Portable
 
   template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
   void
-  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::apply_periodicity(
-    const AffineConstraints<number> &periodicity)
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::replace_periodic_slaves()
   {
     const auto &partitioner = matrix_free.get_vector_partitioner();
-    AssertThrow(!partitioner ||
-                  Utilities::MPI::n_mpi_processes(partitioner->get_mpi_communicator()) == 1,
-                ExcMessage("apply_periodicity(): one rank only"));
 
     for (unsigned int color = 0; color < colored_graph.size(); ++color)
       {
@@ -585,20 +589,13 @@ namespace Portable
                 continue;
               const types::global_dof_index global =
                 partitioner ? partitioner->local_to_global(index) : index;
-              if (!periodicity.is_constrained(global))
-                continue;
-              const auto &entries = *periodicity.get_constraint_entries(global);
-              AssertThrow(entries.size() == 1 && entries[0].second == number(1) &&
-                            periodicity.get_inhomogeneity(global) == number(0),
-                          ExcMessage("apply_periodicity(): not an identity constraint"));
-              host(i, cell) =
-                partitioner ? partitioner->global_to_local(entries[0].first) : entries[0].first;
+              const types::global_dof_index master = get_periodic_master(global);
+              if (master != global)
+                host(i, cell) = partitioner ? partitioner->global_to_local(master) : master;
             }
         Kokkos::deep_copy(local_to_global, host);
       }
   }
-
-
 
 
 
@@ -1575,6 +1572,17 @@ namespace Portable
     use_overlap_communication_computation() const
   {
     return matrix_free.use_overlap_communication_computation();
+  }
+
+
+
+  template <int dim, int fe_degree, typename number, typename Material, int n_q_points_1d>
+  types::global_dof_index
+  ElasticityOperator<dim, fe_degree, number, Material, n_q_points_1d>::get_periodic_master(
+    const types::global_dof_index dof) const
+  {
+    const auto it = periodic_masters.find(dof);
+    return it == periodic_masters.end() ? dof : it->second;
   }
 
 

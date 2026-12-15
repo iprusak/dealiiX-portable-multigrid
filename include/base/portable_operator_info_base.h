@@ -10,7 +10,10 @@
 #include <deal.II/dofs/dof_handler.h>
 #include <deal.II/dofs/dof_tools.h>
 
+#include <deal.II/lac/affine_constraints.h>
+
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 DEAL_II_NAMESPACE_OPEN
@@ -54,6 +57,14 @@ namespace Portable
 
     virtual bool
     use_overlap_communication_computation() const = 0;
+
+    // The DoF (global index) the operator uses in place of dof: the master of
+    // a periodic slave, see make_periodic_masters(), otherwise dof itself.
+    virtual types::global_dof_index
+    get_periodic_master(const types::global_dof_index dof) const
+    {
+      return dof;
+    }
   };
 
 
@@ -116,6 +127,48 @@ namespace Portable
     if (a == nullptr || b == nullptr)
       return false;
     return a->is_globally_compatible(*b);
+  }
+
+
+
+  // Slave -> master of the periodicity u_s = u_m in the constraints: their
+  // lines with entries on a mesh without hanging nodes, each with one entry of
+  // weight 1 and no inhomogeneity. On one rank only. With hanging nodes (cells
+  // of different levels) empty: such lines are left to MatrixFree, periodicity
+  // is not supported there.
+  template <int dim, typename number>
+  std::unordered_map<types::global_dof_index, types::global_dof_index>
+  make_periodic_masters(const DoFHandler<dim>           &dof_handler,
+                        const AffineConstraints<number> &constraints)
+  {
+    std::unordered_map<types::global_dof_index, types::global_dof_index> masters;
+
+    bool has_entries = false;
+    for (const auto &line : constraints.get_lines())
+      has_entries = has_entries || !line.entries.empty();
+    if (!has_entries)
+      return masters;
+
+    int level = -1;
+    for (const auto &cell : dof_handler.active_cell_iterators())
+      if (!cell->is_artificial())
+        {
+          if (level >= 0 && cell->level() != level)
+            return masters;
+          level = cell->level();
+        }
+
+    AssertThrow(Utilities::MPI::n_mpi_processes(dof_handler.get_mpi_communicator()) == 1,
+                ExcMessage("Periodicity constraints: one rank only"));
+    for (const auto &line : constraints.get_lines())
+      if (!line.entries.empty())
+        {
+          AssertThrow(line.entries.size() == 1 && line.entries[0].second == number(1) &&
+                        line.inhomogeneity == number(0),
+                      ExcMessage("Periodicity constraints: not of the form u_s = u_m"));
+          masters[line.index] = line.entries[0].first;
+        }
+    return masters;
   }
 
 
