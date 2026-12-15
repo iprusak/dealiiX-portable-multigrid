@@ -321,7 +321,7 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
       AssertThrow(levels[0].degree == 1,
                   ExcMessage("The AMG coarse solver needs a level of degree 1."));
       coarse_amg = std::make_unique<TangentMueLu<dim, Number, AMGMaterial>>(
-        levels[0].matrix->get_dof_handler(),
+        *levels[0].matrix,
         *levels[0].transfer_constraints,
         amg_material,
         *Levels::make_mapping(),
