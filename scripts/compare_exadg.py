@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """The Newton drivers against ExaDG's results on the alveolar meshes.
 
-  compare_exadg.py REFERENCE RUNS [--steps 1,6,11,16,21]
+  compare_exadg.py REFERENCE RUNS [--loads 1]
 
 REFERENCE: results/symmetric of dealii-X-Lung-Meshes.zip, extracted.
-RUNS/<name>/run.log, RUNS/<name>/solution_<step>.*.vtu with the names of CASES
-(newton_exadg_alex.sbatch). Per case over all load steps of ExaDG that the run
-has: largest relative difference of the averaged stress (diagonal of P, with its
-load) and of the solid volume. With .vtu files: the difference of u node by node, relative
-to max |u| of ExaDG, maximum and root mean square over the nodes. ExaDG's files
-are in single precision (1e-7). Needs numpy, scipy and vtk.
+RUNS/<name>/run.log, solution.pvd and the .vtu files, with the names of CASES
+(newton_exadg_alex.sbatch). Per case at the given load factors: relative
+difference of the averaged stress (diagonal of P) and of the solid volume, and
+of u node by node, relative to max |u| of ExaDG, maximum and root mean square
+over the nodes. ExaDG's .vtu files are in single precision (1e-7). Needs numpy,
+scipy and vtk.
 """
 
 import argparse
@@ -32,9 +32,9 @@ CASES = {
 
 
 def reference_table(directory, name):
-    """load -> (diagonal of P, current solid volume)"""
+    """load -> (diagonal of P, current solid volume, load step)"""
     data = np.loadtxt(os.path.join(directory, name + "_macroscopic_quantities.txt"))
-    return {round(r[0], 8): (r[[11, 15, 19]], r[21]) for r in data}
+    return {round(r[0], 8): (r[[11, 15, 19]], r[21], step) for step, r in enumerate(data)}
 
 
 def run_table(log):
@@ -45,6 +45,14 @@ def run_table(log):
             P = np.array(w[w.index("P") + 1 : w.index("P") + 10], float)
             result[round(float(w[w.index("load") + 1]), 8)] = (P[[0, 4, 8]], float(w[-1]))
     return result
+
+
+def run_step(run, load):
+    """the number of the solution_<step> files of a load, from solution.pvd"""
+    for t, step in re.findall(r'timestep="([^"]+)".*file="solution_(\d+)', open(os.path.join(run, "solution.pvd")).read()):
+        if abs(float(t) - load) < 1e-8:
+            return step
+    return None
 
 
 def read_field(files, name):
@@ -86,7 +94,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference")
     parser.add_argument("runs")
-    parser.add_argument("--steps", default="1,6,11,16,21")
+    parser.add_argument("--loads", default="1")
     args = parser.parse_args()
 
     n_found = 0
@@ -99,22 +107,26 @@ def main():
         n_found += 1
         directory = os.path.join(args.reference, directory)
         reference, result = reference_table(directory, name), run_table(log)
-        loads = [t for t in result if t in reference]
         text = open(log).read()
-        if not loads:
-            print(f"{case}: no common load step")
-            continue
-        stress, at = max((np.abs(result[t][0] / reference[t][0] - 1).max(), t) for t in loads)
-        volume = max(abs(result[t][1] / reference[t][1] - 1) for t in loads)
-        print(f"{case}: {len(loads)} load steps, last {max(loads):g}: P {stress:.1e} (load {at:g})  solid volume {volume:.1e}")
+        print(case)
         for key in (r"max \|u\| = .*iterations \d+", r"time: total.*", r"peak GPU memory.*"):
             for match in re.findall(key, text)[:1]:
                 print("    " + match)
-        for step in (int(s) for s in args.steps.split(",")):
-            run_files = glob.glob(os.path.join(run, f"solution_{step:02d}.*.vtu"))
+        for load in (round(float(t), 8) for t in args.loads.split(",")):
+            if load not in reference or load not in result:
+                print(f"    load {load:g}: not in both results")
+                continue
+            (P_ref, volume_ref, step), (P, volume) = reference[load], result[load]
+            print(
+                f"    load {load:g}: P {np.abs(P / P_ref - 1).max():.1e}"
+                f"  solid volume {abs(volume / volume_ref - 1):.1e}"
+            )
+            run_files = glob.glob(os.path.join(run, f"solution_{run_step(run, load)}.*.vtu"))
             reference_files = glob.glob(os.path.join(directory, "vtu", f"{name}_{step:04d}.*.vtu"))
             if run_files and reference_files:
-                print(f"    step {step:2d} {compare_fields(reference_files, run_files)}")
+                print("    " + compare_fields(reference_files, run_files))
+            else:
+                print(f"    no files of u ({len(run_files)} ours, {len(reference_files)} ExaDG)")
     return 0 if n_found else 1
 
 

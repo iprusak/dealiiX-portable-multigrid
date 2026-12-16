@@ -11,11 +11,11 @@
 # Ogden, p = 1, 2; symmetry conditions, F = 1.4938 I, Newton and CG to 1e-6
 # absolute or relative. Our fastest configuration: p-multigrid levels, AMG,
 # linearization data and outer CG in float, residual and solution in double,
-# AMG rebuilt when CG slows down by a factor of 3. Each case twice:
-#   fields  ExaDG's 21 load steps, u to .vtu (steps KEEP are kept)
-#   time    10 load steps, no files
+# AMG rebuilt when CG slows down by a factor of 3, 10 load steps behind a small
+# first one (ExaDG: 20). u at the last load step is kept (.vtu); writing the
+# files counts as "other" in the times, not as solve.
 # Builds COMMIT in DIR. Afterwards copy DIR/runs and compare with
-#   scripts/compare_exadg.py <extracted results/symmetric> runs/fields
+#   scripts/compare_exadg.py <extracted results/symmetric> runs
 #
 #   SRC=$SLURM_SUBMIT_DIR    clone that has COMMIT
 #   COMMIT=origin/newton-exadg-results
@@ -23,7 +23,7 @@
 #   MESHES=$HOME/codes/lung_application/meshes
 #   ENV=$HOME/sw/env-alex-a100-float.sh   deal.II and Trilinos with float
 #   RUN_TIMEOUT=900   seconds per program run
-#   KEEP="01 06 11 16 21"
+#   LOAD_STEPS=10
 
 SRC=${SRC:-$SLURM_SUBMIT_DIR}
 COMMIT=${COMMIT:-origin/newton-exadg-results}
@@ -31,7 +31,7 @@ DIR=${DIR:-$HOME/codes/newton-exadg-results}
 MESHES=${MESHES:-$HOME/codes/lung_application/meshes}
 ENV=${ENV:-$HOME/sw/env-alex-a100-float.sh}
 RUN_TIMEOUT=${RUN_TIMEOUT:-900}
-KEEP=${KEEP:-"01 06 11 16 21"}
+LOAD_STEPS=${LOAD_STEPS:-10}
 
 source "$ENV"
 hostname
@@ -69,25 +69,23 @@ done
 grep real "$DIR"/newton_elasticity*.log
 
 failed=0
-# run kind mesh material degree
+# run mesh material degree
 run()
 {
-  local kind=$1 mesh=$2 material=$3 degree=$4
+  local mesh=$1 material=$2 degree=$3
   local name=$mesh-$material-p$degree
-  local dir=$DIR/runs/$kind/$name steps=20 first=0.01 output=0 flag= model program
-  [ $kind = fields ] && { output=1; flag=--output; }
-  [ $kind = time ] && { steps=10; first=0.005; }
+  local dir=$DIR/runs/$name model program
   [ $material = svk ] && model=--youngs=5.46e3 || model=--material=ogden
   mkdir -p "$dir"
   cd "$dir" || exit 1
   # hex: output is the 6th argument, tet: --output
-  local arguments=($degree 0 $steps 0 1e-6)
+  local arguments=($degree 0 $LOAD_STEPS 0 1e-6)
   if [ $mesh = hex ]; then
     program=$DIR/newton_elasticity/program
-    arguments+=($output)
+    arguments+=(1)
   else
     program=$DIR/newton_elasticity_tet/program
-    arguments+=($flag)
+    arguments+=(--output)
   fi
 
   # one call per sample: nvidia-smi -lms buffers its output
@@ -98,7 +96,7 @@ run()
   local sampler=$!
   timeout $RUN_TIMEOUT mpirun -np 1 "$program" "${arguments[@]}" \
     --mesh="$MESHES/alveolar_${mesh}_small.msh" --stretch=0.4938015821857216 $model \
-    --first-step=$first --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 --no-predictor \
+    --first-step=0.01 --cg-abs=1e-6 --newton-abs=1e-6 --newton-rel=1e-6 --no-predictor \
     --extrapolate --outer=cg --tangent=float --pmg --coarse=amg --amg-adaptive=3 \
     --smoothing-degree=5 --macroscopic > run.log 2>&1
   local status=$?
@@ -106,7 +104,7 @@ run()
   wait $sampler 2> /dev/null
   echo "peak GPU memory: $(sort -n memory.txt | tail -n 1) MiB" >> run.log
 
-  echo; echo "=============== $kind $name: exit $status"
+  echo; echo "=============== $name: exit $status"
   if [ $status -ne 0 ]; then
     tail -n 40 run.log
     failed=$((failed + 1))
@@ -114,22 +112,18 @@ run()
     grep -E "^p-multigrid|^Newton:|max \|u\||^time:|^peak" run.log
     grep "macroscopic: load" run.log | tail -n 1
   fi
-  # the steps to compare
-  local file step
+  # only the last load step is compared
+  local file last
+  printf -v last "solution_%02d" $((LOAD_STEPS + 1))
   for file in solution_*.vtu solution_*.pvtu; do
-    [ -f "$file" ] || continue
-    step=${file#solution_}
-    step=${step%%.*}
-    [[ " $KEEP " == *" $step "* ]] || rm "$file"
+    [[ ! -f "$file" || "$file" == $last.* ]] || rm "$file"
   done
 }
 
-for kind in time fields; do
-  for mesh in hex tet; do
-    for material in svk ogden; do
-      for degree in 1 2; do
-        run $kind $mesh $material $degree
-      done
+for mesh in hex tet; do
+  for material in svk ogden; do
+    for degree in 1 2; do
+      run $mesh $material $degree
     done
   done
 done
