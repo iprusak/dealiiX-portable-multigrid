@@ -11,8 +11,12 @@
 
 #include <deal.II/fe/mapping.h>
 
+#include <deal.II/grid/grid_tools.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "base/portable_laplace_operator_base.h"
 #include "kernels/laplace_dg_diagonal_kernel.h"
@@ -121,6 +125,13 @@ namespace Portable
     void
     fill_axis_aligned_face_data();
 
+    // Fill the face values and normal derivatives of the ghost cells at the
+    // faces shared with owned cells, from the traces that their owners
+    // computed; public because nvcc rejects a KOKKOS_LAMBDA inside a private
+    // member function
+    void
+    exchange_face_traces() const;
+
     // rhs_i = value * integral of phi_i over the owned cells, 0 on the
     // constrained DoFs; requires AdditionalData::axis_aligned_cells
     void
@@ -160,7 +171,8 @@ namespace Portable
     static constexpr unsigned int n_q_points_face = Utilities::pow(n_q_points_1d, dim - 1);
 
 
-    // as deal.II's portable matrix-free class: null on a serial triangulation
+    // Owned DoFs only, the neighbors' data come from exchange_face_traces();
+    // null on a serial triangulation
     std::shared_ptr<const Utilities::MPI::Partitioner> partitioner;
 
     bool overlap_communication_computation = false;
@@ -194,7 +206,8 @@ namespace Portable
     std::vector<std::pair<unsigned int, unsigned int>>                cell_local_info;
     std::vector<std::vector<unsigned int>>                            cell_level_index_map;
     std::array<unsigned int, n_local_dofs>                            lexicographic_numbering;
-    // cell_local_info: locally owned cells first, then the ghost neighbors
+    // cell_local_info: locally owned cells first, then the ghost neighbors;
+    // the latter have face data only
     unsigned int n_owned_cells = 0;
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>
       geometric_transformation_symmetric_cell;
@@ -217,10 +230,22 @@ namespace Portable
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>    jxw_boundary_face;
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>    penalty_parameters_inner_face;
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>    penalty_parameters_boundary_face;
+
+    // Faces between an owned and a ghost cell: owned cell, its face number,
+    // ghost cell, its face number, ghost block in face_traces. The owned block
+    // of the i-th face is i. A block: values, then normal derivatives, at the
+    // face quadrature points.
+    static constexpr unsigned int n_trace_entries = 2 * n_q_points_face;
+    Kokkos::View<unsigned int *[5], MemorySpace::Default::kokkos_space>      partition_faces;
+    std::shared_ptr<const Utilities::MPI::Partitioner>                       trace_partitioner;
+    mutable LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> face_traces;
+
     template <bool abstracted_kernels>
     void
     vmult_impl(LinearAlgebra::distributed::Vector<Number, MemorySpace::Default>       &dst,
-               const LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> &src) const;
+               const LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> &src,
+               const bool ghost_exchange_on = true,
+               const bool computation_on    = true) const;
 
 
     void
@@ -241,6 +266,9 @@ namespace Portable
 
     void
     compute_face_info();
+
+    void
+    setup_trace_exchange();
 
     // owned + ghost entries, what a DeviceVector over vec.get_values() spans
     static unsigned int
@@ -322,6 +350,8 @@ namespace Portable
 
     compute_face_info();
 
+    setup_trace_exchange();
+
     is_constrained_local.clear();
     is_constrained_local.shrink_to_fit();
 
@@ -352,6 +382,8 @@ namespace Portable
     n_owned_cells          = other.n_owned_cells;
     face_info_cpu          = other.face_info_cpu;
     face_info              = other.face_info;
+    partition_faces        = other.partition_faces;
+    trace_partitioner      = other.trace_partitioner;
     inverse_diagonal_entries.reset();
 
     setup_shape_data();
@@ -442,6 +474,9 @@ namespace Portable
           2 * dim,
           cell_local_info.size());
     }
+
+    if (trace_partitioner)
+      face_traces.reinit(trace_partitioner);
   }
 
   template <int dim, int fe_degree, int n_q_points_1d, typename Number>
@@ -467,10 +502,10 @@ namespace Portable
   void
   LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::vmult_impl(
     LinearAlgebra::distributed::Vector<Number, MemorySpace::Default>       &dst,
-    const LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> &src) const
+    const LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> &src,
+    const bool                                                              ghost_exchange_on,
+    const bool                                                              computation_on) const
   {
-    src.update_ghost_values();
-
     DeviceVector<Number> src_device(src.get_values(), mpi_local_size(src)),
       dst_device(dst.get_values(), mpi_local_size(dst));
 
@@ -489,11 +524,11 @@ namespace Portable
 
     // n_cells_per_batch = 1u;
 
-    const unsigned int n_cells          = cell_local_info.size();
+    const unsigned int n_cells          = n_owned_cells;
     const unsigned int n_inner_faces    = face_info_cpu[0].size();
     const unsigned int n_boundary_faces = face_info_cpu[1].size();
 
-    if (n_cells > 0)
+    if (computation_on && n_cells > 0)
       {
         if constexpr (abstracted_kernels)
           {
@@ -529,7 +564,13 @@ namespace Portable
               n_blocks,
               threads_per_block);
           }
+      }
 
+    if (ghost_exchange_on)
+      exchange_face_traces();
+
+    if (computation_on && n_cells > 0)
+      {
         if constexpr (abstracted_kernels)
           {
             if (n_inner_faces > 0)
@@ -622,12 +663,8 @@ namespace Portable
           }
       }
 
-
-    src.zero_out_ghost_values();
-    dst.zero_out_ghost_values();
-
-
-    copy_constrained_values(src, dst);
+    if (ghost_exchange_on)
+      copy_constrained_values(src, dst);
   }
 
   template <int dim, int fe_degree, int n_q_points_1d, typename Number>
@@ -638,108 +675,59 @@ namespace Portable
     const bool                                                              ghost_exchange_on,
     const bool                                                              computation_on) const
   {
-    if (ghost_exchange_on)
-      src.update_ghost_values();
+    vmult_impl<false>(dst, src, ghost_exchange_on, computation_on);
+  }
 
-    DeviceVector<Number> src_device(src.get_values(), mpi_local_size(src)),
-      dst_device(dst.get_values(), mpi_local_size(dst));
+  template <int dim, int fe_degree, int n_q_points_1d, typename Number>
+  void
+  LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::exchange_face_traces() const
+  {
+    if (!trace_partitioner)
+      return;
 
-    constexpr bool is_serial =
-      std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value;
+    using ExecSpace = MemorySpace::Default::kokkos_space::execution_space;
 
-    unsigned int n_cells_per_batch = numbers::invalid_unsigned_int;
-    unsigned int n_blocks          = numbers::invalid_unsigned_int;
-    unsigned int threads_per_block = numbers::invalid_unsigned_int;
-    if (is_serial)
+    const auto            faces              = partition_faces;
+    const auto            values             = face_values_at_quads;
+    const auto            normal_derivatives = face_normal_derivatives_at_quads;
+    Number               *traces             = face_traces.get_values();
+    constexpr std::size_t n_q                = n_q_points_face;
+    const std::size_t     n_points           = partition_faces.extent(0) * n_q;
+
+    // size_t view indices: Kokkos computes the offset in the index type
+    if (n_points > 0)
       {
-        n_cells_per_batch = 1u;
-        n_blocks          = 1u;
-        threads_per_block = 1u;
+        Kokkos::parallel_for(
+          "LaplaceOperatorDG::pack_face_traces",
+          Kokkos::RangePolicy<ExecSpace>(0, n_points),
+          KOKKOS_LAMBDA(const std::size_t i) {
+            const std::size_t f = i / n_q, q = i % n_q;
+            const std::size_t cell = faces(f, 0), face = faces(f, 1);
+
+            traces[2 * n_q * f + q]       = values(q, face, cell);
+            traces[2 * n_q * f + n_q + q] = normal_derivatives(q, face, cell);
+          });
+        Kokkos::fence();
       }
 
-    const unsigned int n_cells          = cell_local_info.size();
-    const unsigned int n_inner_faces    = face_info_cpu[0].size();
-    const unsigned int n_boundary_faces = face_info_cpu[1].size();
+    face_traces.update_ghost_values();
 
-
-    if (computation_on)
+    if (n_points > 0)
       {
-        if (n_cells > 0)
-          {
-            BK3::DG::compute_cell<dim, fe_degree + 1, n_q_points_1d, Number>(
-              shape_data.shape_values,
-              shape_data.shape_gradients_collocation,
-              geometric_transformation_symmetric_cell,
-              src_device,
-              dst_device,
-              interpolate_quad_to_boundary,
-              face_values_at_quads,
-              face_normal_derivatives_at_quads,
-              dof_indices,
-              n_cells,
-              n_cells_per_batch,
-              n_blocks,
-              threads_per_block);
+        Kokkos::parallel_for(
+          "LaplaceOperatorDG::unpack_face_traces",
+          Kokkos::RangePolicy<ExecSpace>(0, n_points),
+          KOKKOS_LAMBDA(const std::size_t i) {
+            const std::size_t f = i / n_q, q = i % n_q;
+            const std::size_t cell = faces(f, 2), face = faces(f, 3), block = faces(f, 4);
 
-            Kokkos::fence();
-
-
-            if (n_inner_faces > 0)
-              BK3::DG::compute_inner_faces<dim, fe_degree + 1, n_q_points_1d, Number>(
-                shape_data.shape_gradients_collocation,
-                jacobians_times_normal_inner_face,
-                jxw_inner_face,
-                penalty_parameters_inner_face,
-                face_values_at_quads,
-                face_normal_derivatives_at_quads,
-                face_info[0],
-                n_inner_faces,
-                n_cells_per_batch,
-                n_blocks,
-                threads_per_block);
-
-            Kokkos::fence();
-
-            if (n_boundary_faces > 0)
-              BK3::DG::compute_boundary_faces<dim, fe_degree + 1, n_q_points_1d, Number>(
-                shape_data.shape_gradients_collocation,
-                jacobians_times_normal_boundary_face,
-                jxw_boundary_face,
-                penalty_parameters_boundary_face,
-                face_values_at_quads,
-                face_normal_derivatives_at_quads,
-                face_info[1],
-                n_boundary_faces,
-                n_cells_per_batch,
-                n_blocks,
-                threads_per_block);
-
-            Kokkos::fence();
-
-
-            BK3::DG::distribute_face_to_global<dim, fe_degree + 1, n_q_points_1d, Number>(
-              shape_data.shape_values,
-              dst_device,
-              interpolate_quad_to_boundary,
-              face_values_at_quads,
-              face_normal_derivatives_at_quads,
-              dof_indices,
-              n_cells,
-              n_cells_per_batch,
-              n_blocks,
-              threads_per_block);
-
-            Kokkos::fence();
-          }
+            values(q, face, cell)             = traces[2 * n_q * block + q];
+            normal_derivatives(q, face, cell) = traces[2 * n_q * block + n_q + q];
+          });
+        Kokkos::fence();
       }
 
-    if (ghost_exchange_on)
-      {
-        src.zero_out_ghost_values();
-        dst.zero_out_ghost_values();
-
-        copy_constrained_values(src, dst);
-      }
+    face_traces.zero_out_ghost_values();
   }
 
 
@@ -754,9 +742,7 @@ namespace Portable
 
     if (parallel_triangulation != nullptr)
       partitioner = std::make_shared<Utilities::MPI::Partitioner>(
-        dof_handler->locally_owned_dofs(),
-        DoFTools::extract_locally_relevant_dofs(*dof_handler),
-        parallel_triangulation->get_mpi_communicator());
+        dof_handler->locally_owned_dofs(), parallel_triangulation->get_mpi_communicator());
     else
       partitioner.reset();
 
@@ -1032,13 +1018,13 @@ namespace Portable
       this->dof_indices = Kokkos::View<unsigned int **, MemorySpace::Default::kokkos_space>(
         Kokkos::view_alloc("dof_indices", Kokkos::WithoutInitializing),
         n_local_dofs,
-        cell_local_info.size());
+        n_owned_cells);
 
       auto dof_indices_host = Kokkos::create_mirror_view(this->dof_indices);
 
       std::vector<types::global_dof_index> local_dof_indices(n_local_dofs);
 
-      for (unsigned int cell_id = 0; cell_id < this->cell_local_info.size(); ++cell_id)
+      for (unsigned int cell_id = 0; cell_id < n_owned_cells; ++cell_id)
         {
           const auto &cell =
             typename dealii::DoFHandler<dim>::active_cell_iterator(&triangulation,
@@ -1073,7 +1059,7 @@ namespace Portable
         Kokkos::View<Number *, MemorySpace::Default::kokkos_space>(
           Kokkos::view_alloc("geometric_transformation_symmetric_cell",
                              Kokkos::WithoutInitializing),
-          cell_local_info.size() * symmetric_tensor_dim * n_q_points);
+          n_owned_cells * symmetric_tensor_dim * n_q_points);
 
       if (axis_aligned_cells)
         {
@@ -1100,7 +1086,7 @@ namespace Portable
                               quadrature,
                               update_JxW_values | update_jacobians);
 
-      for (unsigned int cell_id = 0; cell_id < this->cell_local_info.size(); ++cell_id)
+      for (unsigned int cell_id = 0; cell_id < n_owned_cells; ++cell_id)
         {
           const auto &cell = typename dealii::Triangulation<dim>::active_cell_iterator(
             &triangulation, cell_local_info[cell_id].first, cell_local_info[cell_id].second);
@@ -1395,6 +1381,80 @@ namespace Portable
   }
 
   template <int dim, int fe_degree, int n_q_points_1d, typename Number>
+  void
+  LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::setup_trace_exchange()
+  {
+    trace_partitioner.reset();
+    partition_faces = {};
+    if (!partitioner)
+      return;
+
+    std::vector<std::array<unsigned int, 4>> faces;
+    for (const auto &info : face_info_cpu[0])
+      if (info[1] >= n_owned_cells)
+        faces.push_back({{info[0], info[2], info[1], info[3]}});
+
+    const MPI_Comm                comm     = partitioner->get_mpi_communicator();
+    const types::global_dof_index n_owned  = faces.size();
+    const auto [first_block, n_blocks_all] = Utilities::MPI::partial_and_total_sum(n_owned, comm);
+
+    // global block numbers of the traces, by cell and face number
+    using FaceBlocks = std::array<types::global_dof_index, 2 * dim>;
+    std::vector<FaceBlocks> blocks(cell_local_info.size());
+    for (FaceBlocks &cell_blocks : blocks)
+      cell_blocks.fill(numbers::invalid_dof_index);
+    for (unsigned int f = 0; f < faces.size(); ++f)
+      blocks[faces[f][0]][faces[f][1]] = first_block + f;
+
+    using ActiveCellIterator = typename DoFHandler<dim>::active_cell_iterator;
+    GridTools::exchange_cell_data_to_ghosts<FaceBlocks, DoFHandler<dim>>(
+      *dof_handler,
+      [&](const ActiveCellIterator &cell) -> std::optional<FaceBlocks>
+      { return blocks[cell_level_index_map[cell->level()][cell->index()]]; },
+      [&](const ActiveCellIterator &cell, const FaceBlocks &cell_blocks)
+      {
+        // skip the ghost cells without a common face, not in cell_local_info
+        const unsigned int c = cell_level_index_map[cell->level()][cell->index()];
+        if (c < cell_local_info.size() &&
+            cell_local_info[c] ==
+              std::pair<unsigned int, unsigned int>(cell->level(), cell->index()))
+          blocks[c] = cell_blocks;
+      });
+
+    IndexSet owned_entries(n_blocks_all * n_trace_entries);
+    owned_entries.add_range(first_block * n_trace_entries,
+                            (first_block + n_owned) * n_trace_entries);
+
+    std::vector<types::global_dof_index> ghost_blocks;
+    for (const auto &face : faces)
+      {
+        ghost_blocks.push_back(blocks[face[2]][face[3]]);
+        AssertThrow(ghost_blocks.back() != numbers::invalid_dof_index, ExcInternalError());
+      }
+    std::sort(ghost_blocks.begin(), ghost_blocks.end());
+    IndexSet ghost_entries(owned_entries.size());
+    for (const types::global_dof_index block : ghost_blocks)
+      ghost_entries.add_range(block * n_trace_entries, (block + 1) * n_trace_entries);
+
+    trace_partitioner =
+      std::make_shared<Utilities::MPI::Partitioner>(owned_entries, ghost_entries, comm);
+
+    partition_faces = Kokkos::View<unsigned int *[5], MemorySpace::Default::kokkos_space>(
+      Kokkos::view_alloc("partition_faces", Kokkos::WithoutInitializing), faces.size());
+    auto partition_faces_host = Kokkos::create_mirror_view(partition_faces);
+    for (unsigned int f = 0; f < faces.size(); ++f)
+      {
+        for (unsigned int k = 0; k < 4; ++k)
+          partition_faces_host(f, k) = faces[f][k];
+        partition_faces_host(f, 4) =
+          trace_partitioner->global_to_local(blocks[faces[f][2]][faces[f][3]] * n_trace_entries) /
+          n_trace_entries;
+      }
+    Kokkos::deep_copy(partition_faces, partition_faces_host);
+    Kokkos::fence();
+  }
+
+  template <int dim, int fe_degree, int n_q_points_1d, typename Number>
   Kokkos::View<double **, MemorySpace::Default::kokkos_space>
   LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::cell_extents_on_device() const
   {
@@ -1439,7 +1499,7 @@ namespace Portable
     const auto geometry = geometric_transformation_symmetric_cell;
     Kokkos::parallel_for(
       "LaplaceOperatorDG::axis_aligned_cells",
-      Kokkos::RangePolicy<ExecSpace>(0, cell_local_info.size()),
+      Kokkos::RangePolicy<ExecSpace>(0, n_owned_cells),
       KOKKOS_LAMBDA(const int c) {
         double cell_measure = 1.;
         for (unsigned int d = 0; d < dim; ++d)
