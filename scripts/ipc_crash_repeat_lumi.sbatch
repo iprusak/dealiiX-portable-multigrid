@@ -66,7 +66,7 @@ table() {
 for round in $(seq $ROUNDS); do
   for setting in $SETTINGS; do
     case $setting in
-      default) vars=() ;;
+      default) vars=(MPICH_GPU_IPC_CACHE_MAX_SIZE=50) ;;
       cache1000) vars=(MPICH_GPU_IPC_CACHE_MAX_SIZE=1000) ;;
       noipc) vars=(MPICH_GPU_IPC_ENABLED=0) ;;
       *) echo "unknown setting $setting"; exit 1 ;;

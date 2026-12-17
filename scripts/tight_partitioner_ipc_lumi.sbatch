@@ -54,7 +54,7 @@ for entry in $CASES; do
   read -r min max < <(python3 -c "n = $RANKS * $size; print(int(0.71 * n), int(1.42 * n))")
   for setting in $SETTINGS; do
     case $setting in
-      default) vars=() ;;
+      default) vars=(MPICH_GPU_IPC_CACHE_MAX_SIZE=50) ;;
       cache1000) vars=(MPICH_GPU_IPC_CACHE_MAX_SIZE=1000) ;;
       noipc) vars=(MPICH_GPU_IPC_ENABLED=0) ;;
       *) echo "unknown setting $setting"; exit 1 ;;
