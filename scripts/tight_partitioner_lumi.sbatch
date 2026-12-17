@@ -24,7 +24,11 @@
 #   SRC=$SLURM_SUBMIT_DIR    clone that has the two commits
 #   OLD=1ce07cb  NEW=f04b3f0
 #   SCRIPTS=origin/tight-partitioner    commit of the table script
-#   DIR=$DX_BUILD/tight-partitioner    sources, builds and logs, removed first
+#   IPC_CACHE=1000    MPICH_GPU_IPC_CACHE_MAX_SIZE. With the default of Cray
+#     MPICH, 50, the V-cycle is up to 6 times slower on 8 GPUs and some runs end
+#     in a GPU memory access fault (jobs 24588127, 24588481, 24589301).
+#   DIR=$DX_BUILD/tight-partitioner-ipc$IPC_CACHE    sources, builds and logs,
+#     removed first
 #   DEGREES="1 2 3 4"  RANKS="8 4 2"  N_SMOOTH=5  OVERLAP=0
 #   SIZES="6.4e4 2.5e5 1e6 4e6 1.6e7"    DoFs per GPU
 #   MAX_CELLS=5000000    per rank in part 2, host memory (p=1: no 1.6e7)
@@ -36,7 +40,8 @@
 source "${ENV:-/project/project_465002929/ivan/lumi-build/env-lumi.sh}"
 SRC=${SRC:-$SLURM_SUBMIT_DIR}
 SCRIPTS=${SCRIPTS:-origin/tight-partitioner}
-DIR=${DIR:-$DX_BUILD/tight-partitioner}
+IPC_CACHE=${IPC_CACHE:-1000}
+DIR=${DIR:-$DX_BUILD/tight-partitioner-ipc$IPC_CACHE}
 DEGREES=${DEGREES:-"1 2 3 4"}
 RANKS=${RANKS:-"8 4 2"}
 N_SMOOTH=${N_SMOOTH:-5}
@@ -59,9 +64,11 @@ step() {
   echo "--ntasks=$1 --ntasks-per-node=$1 --cpus-per-task=$((56 / $1)) --cpu-bind=$CPU_BIND"
 }
 export MPICH_GPU_SUPPORT_ENABLED=1
+export MPICH_GPU_IPC_CACHE_MAX_SIZE=$IPC_CACHE
 export OMP_NUM_THREADS=1
 
 echo "$(hostname)   $(date)"
+env | grep "^MPICH_GPU"
 # without it deal.II sends device data through host buffers
 grep "DEAL_II_MPI_WITH_DEVICE_SUPPORT" "$DX_DEALII/include/deal.II/base/config.h"
 [ -x "$NUMDIFF_DIR/bin/numdiff" ] || { echo "no numdiff in $NUMDIFF_DIR"; exit 1; }
