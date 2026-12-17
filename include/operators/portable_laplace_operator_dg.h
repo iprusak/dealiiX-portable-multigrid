@@ -1,6 +1,8 @@
 #ifndef portable_laplace_operator_dg_h
 #define portable_laplace_operator_dg_h
 
+#include <deal.II/base/mpi.h>
+#include <deal.II/base/mpi_tags.h>
 #include <deal.II/base/partitioner.h>
 #include <deal.II/base/quadrature_lib.h>
 
@@ -127,8 +129,9 @@ namespace Portable
 
     // Fill the face values and normal derivatives of the ghost cells at the
     // faces shared with owned cells, from the traces that their owners
-    // computed; public because nvcc rejects a KOKKOS_LAMBDA inside a private
-    // member function
+    // computed. Returns without a fence: later kernels see the new data, the
+    // host does not. Public because nvcc rejects a KOKKOS_LAMBDA inside a
+    // private member function
     void
     exchange_face_traces() const;
 
@@ -231,14 +234,21 @@ namespace Portable
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>    penalty_parameters_inner_face;
     Kokkos::View<Number *, MemorySpace::Default::kokkos_space>    penalty_parameters_boundary_face;
 
-    // Faces between an owned and a ghost cell: owned cell, its face number,
-    // ghost cell, its face number, ghost block in face_traces. The owned block
-    // of the i-th face is i. A block: values, then normal derivatives, at the
-    // face quadrature points.
-    static constexpr unsigned int n_trace_entries = 2 * n_q_points_face;
-    Kokkos::View<unsigned int *[5], MemorySpace::Default::kokkos_space>      partition_faces;
-    std::shared_ptr<const Utilities::MPI::Partitioner>                       trace_partitioner;
-    mutable LinearAlgebra::distributed::Vector<Number, MemorySpace::Default> face_traces;
+    // Faces between an owned and a ghost cell, one block of traces each:
+    // values, then normal derivatives, at the face quadrature points.
+    // send_faces(i): owned cell and face number of block i of the send buffer,
+    // receive_faces(i): ghost cell and face number of block i of the receive
+    // buffer. The partitioner of all blocks has the neighbors and the order.
+    static constexpr unsigned int                      n_trace_entries = 2 * n_q_points_face;
+    std::shared_ptr<const Utilities::MPI::Partitioner> trace_partitioner;
+    Kokkos::View<unsigned int *[2], MemorySpace::Default::kokkos_space> send_faces;
+    Kokkos::View<unsigned int *[2], MemorySpace::Default::kokkos_space> receive_faces;
+    Kokkos::View<Number *, MemorySpace::Default::kokkos_space>          trace_send_buffer;
+    Kokkos::View<Number *, MemorySpace::Default::kokkos_space>          trace_receive_buffer;
+#ifndef DEAL_II_MPI_WITH_DEVICE_SUPPORT
+    decltype(Kokkos::create_mirror_view(trace_send_buffer))    trace_send_buffer_host;
+    decltype(Kokkos::create_mirror_view(trace_receive_buffer)) trace_receive_buffer_host;
+#endif
 
     template <bool abstracted_kernels>
     void
@@ -382,8 +392,9 @@ namespace Portable
     n_owned_cells          = other.n_owned_cells;
     face_info_cpu          = other.face_info_cpu;
     face_info              = other.face_info;
-    partition_faces        = other.partition_faces;
     trace_partitioner      = other.trace_partitioner;
+    send_faces             = other.send_faces;
+    receive_faces          = other.receive_faces;
     inverse_diagonal_entries.reset();
 
     setup_shape_data();
@@ -475,8 +486,16 @@ namespace Portable
           cell_local_info.size());
     }
 
-    if (trace_partitioner)
-      face_traces.reinit(trace_partitioner);
+    trace_send_buffer = Kokkos::View<Number *, MemorySpace::Default::kokkos_space>(
+      Kokkos::view_alloc("trace_send_buffer", Kokkos::WithoutInitializing),
+      send_faces.extent(0) * n_trace_entries);
+    trace_receive_buffer = Kokkos::View<Number *, MemorySpace::Default::kokkos_space>(
+      Kokkos::view_alloc("trace_receive_buffer", Kokkos::WithoutInitializing),
+      receive_faces.extent(0) * n_trace_entries);
+#ifndef DEAL_II_MPI_WITH_DEVICE_SUPPORT
+    trace_send_buffer_host    = Kokkos::create_mirror_view(trace_send_buffer);
+    trace_receive_buffer_host = Kokkos::create_mirror_view(trace_receive_buffer);
+#endif
   }
 
   template <int dim, int fe_degree, int n_q_points_1d, typename Number>
@@ -682,52 +701,90 @@ namespace Portable
   void
   LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::exchange_face_traces() const
   {
-    if (!trace_partitioner)
+    const std::size_t n_faces = send_faces.extent(0);
+    AssertDimension(receive_faces.extent(0), n_faces);
+    if (n_faces == 0)
       return;
 
     using ExecSpace = MemorySpace::Default::kokkos_space::execution_space;
+    const ExecSpace exec;
 
-    const auto            faces              = partition_faces;
     const auto            values             = face_values_at_quads;
     const auto            normal_derivatives = face_normal_derivatives_at_quads;
-    Number               *traces             = face_traces.get_values();
     constexpr std::size_t n_q                = n_q_points_face;
-    const std::size_t     n_points           = partition_faces.extent(0) * n_q;
 
     // size_t view indices: Kokkos computes the offset in the index type
-    if (n_points > 0)
+    {
+      const auto faces  = send_faces;
+      const auto buffer = trace_send_buffer;
+      Kokkos::parallel_for(
+        "LaplaceOperatorDG::pack_face_traces",
+        Kokkos::RangePolicy<ExecSpace>(exec, 0, n_faces * n_q),
+        KOKKOS_LAMBDA(const std::size_t i) {
+          const std::size_t f = i / n_q, q = i % n_q;
+          const std::size_t cell = faces(f, 0), face = faces(f, 1);
+
+          buffer(2 * n_q * f + q)       = values(q, face, cell);
+          buffer(2 * n_q * f + n_q + q) = normal_derivatives(q, face, cell);
+        });
+    }
+
+    // the send buffer is complete and the last unpack has read the receive
+    // buffer, before MPI uses them
+    exec.fence();
+
+#ifdef DEAL_II_MPI_WITH_DEVICE_SUPPORT
+    const Number *send_ptr    = trace_send_buffer.data();
+    Number       *receive_ptr = trace_receive_buffer.data();
+#else
+    Kokkos::deep_copy(trace_send_buffer_host, trace_send_buffer);
+    const Number *send_ptr    = trace_send_buffer_host.data();
+    Number       *receive_ptr = trace_receive_buffer_host.data();
+#endif
+
+    const MPI_Comm     comm           = trace_partitioner->get_mpi_communicator();
+    const MPI_Datatype mpi_type       = Utilities::MPI::mpi_type_id_for_type<Number>;
+    constexpr int      tag            = Utilities::MPI::internal::Tags::partitioner_export_end;
+    const auto        &ghost_targets  = trace_partitioner->ghost_targets();
+    const auto        &import_targets = trace_partitioner->import_targets();
+
+    std::vector<MPI_Request> requests;
+    requests.reserve(ghost_targets.size() + import_targets.size());
+    for (const auto &[rank, n_entries] : ghost_targets)
       {
-        Kokkos::parallel_for(
-          "LaplaceOperatorDG::pack_face_traces",
-          Kokkos::RangePolicy<ExecSpace>(0, n_points),
-          KOKKOS_LAMBDA(const std::size_t i) {
-            const std::size_t f = i / n_q, q = i % n_q;
-            const std::size_t cell = faces(f, 0), face = faces(f, 1);
-
-            traces[2 * n_q * f + q]       = values(q, face, cell);
-            traces[2 * n_q * f + n_q + q] = normal_derivatives(q, face, cell);
-          });
-        Kokkos::fence();
+        const int ierr =
+          MPI_Irecv(receive_ptr, n_entries, mpi_type, rank, tag, comm, &requests.emplace_back());
+        AssertThrowMPI(ierr);
+        receive_ptr += n_entries;
       }
-
-    face_traces.update_ghost_values();
-
-    if (n_points > 0)
+    for (const auto &[rank, n_entries] : import_targets)
       {
-        Kokkos::parallel_for(
-          "LaplaceOperatorDG::unpack_face_traces",
-          Kokkos::RangePolicy<ExecSpace>(0, n_points),
-          KOKKOS_LAMBDA(const std::size_t i) {
-            const std::size_t f = i / n_q, q = i % n_q;
-            const std::size_t cell = faces(f, 2), face = faces(f, 3), block = faces(f, 4);
-
-            values(q, face, cell)             = traces[2 * n_q * block + q];
-            normal_derivatives(q, face, cell) = traces[2 * n_q * block + n_q + q];
-          });
-        Kokkos::fence();
+        const int ierr =
+          MPI_Isend(send_ptr, n_entries, mpi_type, rank, tag, comm, &requests.emplace_back());
+        AssertThrowMPI(ierr);
+        send_ptr += n_entries;
       }
+    const int ierr = MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE);
+    AssertThrowMPI(ierr);
 
-    face_traces.zero_out_ghost_values();
+#ifndef DEAL_II_MPI_WITH_DEVICE_SUPPORT
+    Kokkos::deep_copy(trace_receive_buffer, trace_receive_buffer_host);
+#endif
+
+    {
+      const auto faces  = receive_faces;
+      const auto buffer = trace_receive_buffer;
+      Kokkos::parallel_for(
+        "LaplaceOperatorDG::unpack_face_traces",
+        Kokkos::RangePolicy<ExecSpace>(exec, 0, n_faces * n_q),
+        KOKKOS_LAMBDA(const std::size_t i) {
+          const std::size_t f = i / n_q, q = i % n_q;
+          const std::size_t cell = faces(f, 0), face = faces(f, 1);
+
+          values(q, face, cell)             = buffer(2 * n_q * f + q);
+          normal_derivatives(q, face, cell) = buffer(2 * n_q * f + n_q + q);
+        });
+    }
   }
 
 
@@ -1385,7 +1442,8 @@ namespace Portable
   LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::setup_trace_exchange()
   {
     trace_partitioner.reset();
-    partition_faces = {};
+    send_faces    = {};
+    receive_faces = {};
     if (!partitioner)
       return;
 
@@ -1439,18 +1497,41 @@ namespace Portable
     trace_partitioner =
       std::make_shared<Utilities::MPI::Partitioner>(owned_entries, ghost_entries, comm);
 
-    partition_faces = Kokkos::View<unsigned int *[5], MemorySpace::Default::kokkos_space>(
-      Kokkos::view_alloc("partition_faces", Kokkos::WithoutInitializing), faces.size());
-    auto partition_faces_host = Kokkos::create_mirror_view(partition_faces);
-    for (unsigned int f = 0; f < faces.size(); ++f)
+    send_faces = Kokkos::View<unsigned int *[2], MemorySpace::Default::kokkos_space>(
+      Kokkos::view_alloc("send_faces", Kokkos::WithoutInitializing), faces.size());
+    receive_faces = Kokkos::View<unsigned int *[2], MemorySpace::Default::kokkos_space>(
+      Kokkos::view_alloc("receive_faces", Kokkos::WithoutInitializing), faces.size());
+    auto send_faces_host    = Kokkos::create_mirror_view(send_faces);
+    auto receive_faces_host = Kokkos::create_mirror_view(receive_faces);
+
+    // each block goes to the one rank on the other side of its face
+    AssertThrow(trace_partitioner->n_import_indices() == faces.size() * n_trace_entries &&
+                  trace_partitioner->n_ghost_indices() == faces.size() * n_trace_entries,
+                ExcInternalError());
+
+    unsigned int n_sent = 0;
+    for (const auto &[begin, end] : trace_partitioner->import_indices())
       {
-        for (unsigned int k = 0; k < 4; ++k)
-          partition_faces_host(f, k) = faces[f][k];
-        partition_faces_host(f, 4) =
-          trace_partitioner->global_to_local(blocks[faces[f][2]][faces[f][3]] * n_trace_entries) /
-          n_trace_entries;
+        Assert(begin % n_trace_entries == 0 && end % n_trace_entries == 0, ExcInternalError());
+        for (unsigned int f = begin / n_trace_entries; f < end / n_trace_entries; ++f, ++n_sent)
+          {
+            send_faces_host(n_sent, 0) = faces[f][0];
+            send_faces_host(n_sent, 1) = faces[f][1];
+          }
       }
-    Kokkos::deep_copy(partition_faces, partition_faces_host);
+    AssertDimension(n_sent, faces.size());
+
+    for (const auto &face : faces)
+      {
+        const unsigned int block =
+          trace_partitioner->global_to_local(blocks[face[2]][face[3]] * n_trace_entries) /
+            n_trace_entries -
+          faces.size();
+        receive_faces_host(block, 0) = face[2];
+        receive_faces_host(block, 1) = face[3];
+      }
+    Kokkos::deep_copy(send_faces, send_faces_host);
+    Kokkos::deep_copy(receive_faces, receive_faces_host);
     Kokkos::fence();
   }
 
@@ -1701,7 +1782,8 @@ namespace Portable
 
   template <int dim, int fe_degree, int n_q_points_1d, typename Number>
   bool
-  LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::use_overlap_communication_computation() const
+  LaplaceOperatorDG<dim, fe_degree, n_q_points_1d, Number>::use_overlap_communication_computation()
+    const
   {
     return overlap_communication_computation;
   }
