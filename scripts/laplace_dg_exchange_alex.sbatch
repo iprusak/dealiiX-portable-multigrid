@@ -20,7 +20,7 @@
 #
 #   SRC=$SLURM_SUBMIT_DIR    clone that has COMMIT and BASE
 #   COMMIT=origin/dg-trace-exchange  BASE=98c9337
-#   WORK=$HOME/codes/dg-exchange-test    sources and builds, removed first
+#   TEST_DIR=$HOME/codes/dg-exchange-test    sources and builds, removed first
 #   DEGREES="1 2 3 4"  RANKS="2 4 8"  REPS=50
 #   SIZES="6.4e4 2.5e5 1e6 4e6 1.6e7"    DoFs per GPU
 #   TOP_RANKS=8  TOP_SIZES="1.3e8 6.7e7"  tried until one fits
@@ -30,7 +30,7 @@
 SRC=${SRC:-$SLURM_SUBMIT_DIR}
 COMMIT=${COMMIT:-origin/dg-trace-exchange}
 BASE=${BASE:-98c9337}
-WORK=${WORK:-$HOME/codes/dg-exchange-test}
+TEST_DIR=${TEST_DIR:-$HOME/codes/dg-exchange-test}
 DEGREES=${DEGREES:-"1 2 3 4"}
 RANKS=${RANKS:-"2 4 8"}
 REPS=${REPS:-50}
@@ -57,39 +57,45 @@ old=$(git -C "$SRC" rev-parse --verify "$BASE^{commit}") || exit 1
 git -C "$SRC" log -1 --format='new %H %s' "$new"
 git -C "$SRC" log -1 --format='old %H %s' "$old"
 
-rm -rf "$WORK"
-mkdir -p "$WORK/new" "$WORK/old" "$WORK/run"
-git -C "$SRC" archive "$new" | tar -x -C "$WORK/new" || exit 1
-git -C "$SRC" archive "$old" | tar -x -C "$WORK/old" || exit 1
+# only a directory of this script ($WORK is the user's whole work directory)
+case "$TEST_DIR" in
+  */dg-exchange-*) ;;
+  *) echo "TEST_DIR=$TEST_DIR does not end in dg-exchange-<name>" >&2; exit 1 ;;
+esac
+echo "removing $TEST_DIR"
+rm -rf "$TEST_DIR"
+mkdir -p "$TEST_DIR/new" "$TEST_DIR/old" "$TEST_DIR/run"
+git -C "$SRC" archive "$new" | tar -x -C "$TEST_DIR/new" || exit 1
+git -C "$SRC" archive "$old" | tar -x -C "$TEST_DIR/old" || exit 1
 driver=performance_tests/laplace_dg_vmult
-cp "$WORK/new/$driver/program.cc" "$WORK/old/$driver/program.cc"
+cp "$TEST_DIR/new/$driver/program.cc" "$TEST_DIR/old/$driver/program.cc"
 
 for version in old new; do
-  (cmake -S "$WORK/$version/$driver" -B "$WORK/build-$version" -DDEAL_II_DIR="$DX_DEALII" \
-     -DCMAKE_BUILD_TYPE=Release && cmake --build "$WORK/build-$version") \
-    > "$WORK/build-$version.log" 2>&1 &
+  (cmake -S "$TEST_DIR/$version/$driver" -B "$TEST_DIR/build-$version" -DDEAL_II_DIR="$DX_DEALII" \
+     -DCMAKE_BUILD_TYPE=Release && cmake --build "$TEST_DIR/build-$version") \
+    > "$TEST_DIR/build-$version.log" 2>&1 &
 done
 
 failed=0
 echo; echo "=============== tests"
-cmake -S "$WORK/new/tests" -B "$WORK/tests" -DDEAL_II_DIR="$DX_DEALII" \
+cmake -S "$TEST_DIR/new/tests" -B "$TEST_DIR/tests" -DDEAL_II_DIR="$DX_DEALII" \
   -DNUMDIFF_DIR="$NUMDIFF_DIR" -DTEST_TIME_LIMIT=1800 -DTESTSUITE_MPIEXEC=mpiexec \
-  -DTESTSUITE_MPIEXEC_PREFLAGS="--oversubscribe;--bind-to;none" > "$WORK/tests.log" 2>&1 \
-  || { cat "$WORK/tests.log"; exit 1; }
-n_tests=$(ctest --test-dir "$WORK/tests" -N -R "laplace_operator_dg_0[146]" | grep -c "mpirun=4")
+  -DTESTSUITE_MPIEXEC_PREFLAGS="--oversubscribe;--bind-to;none" > "$TEST_DIR/tests.log" 2>&1 \
+  || { cat "$TEST_DIR/tests.log"; exit 1; }
+n_tests=$(ctest --test-dir "$TEST_DIR/tests" -N -R "laplace_operator_dg_0[146]" | grep -c "mpirun=4")
 echo "tests on 4 ranks registered: $n_tests"
 [ "$n_tests" -ge 3 ] || { echo "expected 3"; failed=$((failed + 1)); }
-ctest --test-dir "$WORK/tests" -j 16 --output-on-failure -R "laplace_operator_dg" \
+ctest --test-dir "$TEST_DIR/tests" -j 16 --output-on-failure -R "laplace_operator_dg" \
   || failed=$((failed + 1))
 
 wait
 for version in old new; do
-  if [ ! -x "$WORK/build-$version/program" ]; then
-    tail -n 60 "$WORK/build-$version.log"; echo "$version does not compile"; exit 1
+  if [ ! -x "$TEST_DIR/build-$version/program" ]; then
+    tail -n 60 "$TEST_DIR/build-$version.log"; echo "$version does not compile"; exit 1
   fi
 done
 
-cd "$WORK/run" || exit 1
+cd "$TEST_DIR/run" || exit 1
 
 # run version ranks degree size-per-GPU
 run() {
@@ -97,7 +103,7 @@ run() {
   local dofs; dofs=$(python3 -c "print($2 * $4)")
   echo "--- $1"
   timeout -k 20 $RUN_TIMEOUT mpiexec --oversubscribe --bind-to none -np $2 \
-    "$WORK/build-$1/program" $3 $dofs $REPS d > $name.log 2>&1
+    "$TEST_DIR/build-$1/program" $3 $dofs $REPS d > $name.log 2>&1
   local status=$?
   grep -E "^degree=|^  " $name.log
   [ $status -eq 0 ] || { echo "$name: exit $status"; grep -iE "alloc|error" $name.log | head -n 5; }
@@ -126,7 +132,7 @@ for degree in $DEGREES; do
 done
 
 echo; echo "=============== old against new, median times in ms"
-python3 "$WORK/new/scripts/laplace_dg_exchange_table.py" || failed=$((failed + 1))
+python3 "$TEST_DIR/new/scripts/laplace_dg_exchange_table.py" || failed=$((failed + 1))
 
 echo; echo "failed: $failed"
 [ $failed -eq 0 ]
