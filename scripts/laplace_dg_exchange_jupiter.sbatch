@@ -70,6 +70,11 @@ fi
 grep "DEAL_II_MPI_WITH_DEVICE_SUPPORT" "$DEAL_II_DIR/include/deal.II/base/config.h"
 cat "$DIR/COMMITS"
 
+case "$(basename "$DIR")" in
+  dg-exchange*) ;;
+  *) echo "not removing DIR=$DIR: the name has to match dg-exchange*" >&2; exit 1 ;;
+esac
+echo "removing $DIR"
 rm -rf "$DIR/build-old" "$DIR/build-new" "$DIR/tests" "$DIR/run"
 mkdir -p "$DIR/run"
 cp "$DIR/new/$driver/program.cc" "$DIR/old/$driver/program.cc"

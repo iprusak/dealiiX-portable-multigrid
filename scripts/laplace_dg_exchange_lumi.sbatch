@@ -70,6 +70,11 @@ for ranks in $RANKS $TOP_RANKS; do
   srun $(step $ranks) bash -c 'echo "  rank $SLURM_LOCALID: $(taskset -cp $$)"' || exit 1
 done
 
+case "$(basename "$DIR")" in
+  dg-exchange*) ;;
+  *) echo "not removing DIR=$DIR: the name has to match dg-exchange*" >&2; exit 1 ;;
+esac
+echo "removing $DIR"
 rm -rf "$DIR"
 mkdir -p "$DIR/run"
 for version in $versions; do

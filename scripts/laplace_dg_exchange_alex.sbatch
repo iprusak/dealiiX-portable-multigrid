@@ -58,8 +58,8 @@ git -C "$SRC" log -1 --format='new %H %s' "$new"
 git -C "$SRC" log -1 --format='old %H %s' "$old"
 
 # only a directory of this script ($WORK is the user's whole work directory)
-case "$TEST_DIR" in
-  */dg-exchange-*) ;;
+case "$(basename "$TEST_DIR")" in
+  dg-exchange-*) ;;
   *) echo "TEST_DIR=$TEST_DIR does not end in dg-exchange-<name>" >&2; exit 1 ;;
 esac
 echo "removing $TEST_DIR"
