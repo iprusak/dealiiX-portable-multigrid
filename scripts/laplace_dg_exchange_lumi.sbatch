@@ -29,7 +29,7 @@
 #   DIR=$DX_BUILD/dg-exchange    sources, builds and logs, removed first
 #   DEGREES="1 2 3 4"  RANKS="2 4 8"  REPS=50
 #   SIZES="6.4e4 2.5e5 1e6 4e6 1.6e7"    DoFs per GPU
-#   TOP_RANKS=8  TOP_SIZES="1.3e8 6.7e7"  tried until one fits
+#   TOP_RANKS=8  TOP_SIZES="1.3e8 6.7e7"  tried until one fits; " ": none
 #   RUN_TIMEOUT=900   seconds per program run
 #   ENV=/project/project_465002929/ivan/lumi-build/env-lumi.sh
 
@@ -51,6 +51,11 @@ declare -A commit=([old]=${OLD:-98c9337} [twopack]=${TWOPACK:-cdc301f} [new]=${N
 # 7 cores next to the GPU with the number of the local rank, which is the one
 # that Kokkos selects (core 0 of each group of 8 is not available)
 CPU_BIND=${CPU_BIND:-mask_cpu:0xfe000000000000,0xfe00000000000000,0xfe0000,0xfe000000,0xfe,0xfe00,0xfe00000000,0xfe0000000000}
+# srun options for $1 ranks. A step only gets the cores that it asks for: ask
+# for all 56, for the mask to be allowed with fewer than 8 ranks, too.
+step() {
+  echo "--ntasks=$1 --ntasks-per-node=$1 --cpus-per-task=$((56 / $1)) --cpu-bind=$CPU_BIND"
+}
 export MPICH_GPU_SUPPORT_ENABLED=1
 export OMP_NUM_THREADS=1
 
@@ -58,6 +63,12 @@ echo "$(hostname)   $(date)"
 # without it deal.II sends device data through host buffers
 grep "DEAL_II_MPI_WITH_DEVICE_SUPPORT" "$DX_DEALII/include/deal.II/base/config.h"
 [ -x "$NUMDIFF_DIR/bin/numdiff" ] || { echo "no numdiff in $NUMDIFF_DIR"; exit 1; }
+
+# the pinning, before the long builds
+for ranks in $RANKS $TOP_RANKS; do
+  echo "cores of $ranks ranks:"
+  srun $(step $ranks) bash -c 'echo "  rank $SLURM_LOCALID: $(taskset -cp $$)"' || exit 1
+done
 
 rm -rf "$DIR"
 mkdir -p "$DIR/run"
@@ -109,8 +120,7 @@ run() {
   local dofs status
   dofs=$(python3 -c "print($2 * $4)")
   echo "--- $1"
-  timeout -k 20 $RUN_TIMEOUT srun --ntasks=$2 --ntasks-per-node=$2 --cpus-per-task=7 \
-    --cpu-bind=$CPU_BIND "$DIR/build-$1/program" $3 $dofs $REPS d > $name.log 2>&1
+  timeout -k 20 $RUN_TIMEOUT srun $(step $2) "$DIR/build-$1/program" $3 $dofs $REPS d > $name.log 2>&1
   status=$?
   grep -E "^degree=|^  " $name.log
   # without a working MPI the ranks are independent programs
