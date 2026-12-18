@@ -14,12 +14,12 @@
 # AMG rebuilt when CG slows down by a factor of 3, 10 load steps behind a small
 # first one (ExaDG: 20). u at the last load step is kept (.vtu); writing the
 # files counts as "other" in the times, not as solve.
-# Builds COMMIT in DIR. Afterwards copy DIR/runs and compare with
+# Builds COMMIT in TEST_DIR. Afterwards copy TEST_DIR/runs and compare with
 #   scripts/compare_exadg.py <extracted results/symmetric> runs
 #
 #   SRC=$SLURM_SUBMIT_DIR    clone that has COMMIT
 #   COMMIT=origin/newton-exadg-results
-#   DIR=$HOME/codes/newton-exadg-results   source, builds and runs, removed first
+#   TEST_DIR=$HOME/codes/newton-exadg-results   fixed; source, builds and runs, removed first
 #   MESHES=$HOME/codes/lung_application/meshes
 #   ENV=$HOME/sw/env-alex-a100-float.sh   deal.II and Trilinos with float
 #   RUN_TIMEOUT=900   seconds per program run
@@ -27,7 +27,7 @@
 
 SRC=${SRC:-$SLURM_SUBMIT_DIR}
 COMMIT=${COMMIT:-origin/newton-exadg-results}
-DIR=${DIR:-$HOME/codes/newton-exadg-results}
+TEST_DIR=$HOME/codes/newton-exadg-results
 MESHES=${MESHES:-$HOME/codes/lung_application/meshes}
 ENV=${ENV:-$HOME/sw/env-alex-a100-float.sh}
 RUN_TIMEOUT=${RUN_TIMEOUT:-900}
@@ -49,24 +49,27 @@ grep -q "define DEAL_II_TRILINOS_WITH_TPETRA_INST_FLOAT" "$DX_DEALII/include/dea
 
 commit=$(git -C "$SRC" rev-parse --verify "$COMMIT^{commit}") || exit 1
 git -C "$SRC" log -1 --format='commit %H %s' "$commit"
-rm -rf "$DIR"
-mkdir -p "$DIR/src" "$DIR/runs" || exit 1
-git -C "$SRC" archive "$commit" | tar -x -C "$DIR/src" || exit 1
+# removed below: only a directory of this name
+case $(basename "$TEST_DIR") in newton-exadg-results) ;; *) echo "TEST_DIR=$TEST_DIR" >&2; exit 1 ;; esac
+echo "removing $TEST_DIR"
+rm -rf -- "$TEST_DIR"
+mkdir -p "$TEST_DIR/src" "$TEST_DIR/runs" || exit 1
+git -C "$SRC" archive "$commit" | tar -x -C "$TEST_DIR/src" || exit 1
 
 pids=()
 for target in newton_elasticity newton_elasticity_tet; do
   (
-    cmake -S "$DIR/src/source/$target" -B "$DIR/$target" -DDEAL_II_DIR="$DX_DEALII" \
+    cmake -S "$TEST_DIR/src/source/$target" -B "$TEST_DIR/$target" -DDEAL_II_DIR="$DX_DEALII" \
       -DCMAKE_BUILD_TYPE=Release -DNEWTON_ELASTICITY_PMG_NUMBER=float \
       -DNEWTON_ELASTICITY_LINEARIZATION_FLOAT=ON -DNEWTON_ELASTICITY_AMG_NUMBER=float &&
-      time cmake --build "$DIR/$target" --target program
-  ) > "$DIR/$target.log" 2>&1 &
+      time cmake --build "$TEST_DIR/$target" --target program
+  ) > "$TEST_DIR/$target.log" 2>&1 &
   pids+=($!)
 done
 for pid in "${pids[@]}"; do
-  wait $pid || { tail -n 60 "$DIR"/newton_elasticity*.log; echo "build failed"; exit 1; }
+  wait $pid || { tail -n 60 "$TEST_DIR"/newton_elasticity*.log; echo "build failed"; exit 1; }
 done
-grep real "$DIR"/newton_elasticity*.log
+grep real "$TEST_DIR"/newton_elasticity*.log
 
 failed=0
 # run mesh material degree
@@ -74,17 +77,17 @@ run()
 {
   local mesh=$1 material=$2 degree=$3
   local name=$mesh-$material-p$degree
-  local dir=$DIR/runs/$name model program
+  local dir=$TEST_DIR/runs/$name model program
   [ $material = svk ] && model=--youngs=5.46e3 || model=--material=ogden
   mkdir -p "$dir"
   cd "$dir" || exit 1
   # hex: output is the 6th argument, tet: --output
   local arguments=($degree 0 $LOAD_STEPS 0 1e-6)
   if [ $mesh = hex ]; then
-    program=$DIR/newton_elasticity/program
+    program=$TEST_DIR/newton_elasticity/program
     arguments+=(1)
   else
-    program=$DIR/newton_elasticity_tet/program
+    program=$TEST_DIR/newton_elasticity_tet/program
     arguments+=(--output)
   fi
 
@@ -128,7 +131,7 @@ for mesh in hex tet; do
   done
 done
 
-cd "$DIR/runs" || exit 1
-tar -czf "$DIR/runs.tar.gz" . && ls -lh "$DIR/runs.tar.gz"
+cd "$TEST_DIR/runs" || exit 1
+tar -czf "$TEST_DIR/runs.tar.gz" . && ls -lh "$TEST_DIR/runs.tar.gz"
 echo; echo "failed: $failed"
 [ $failed -eq 0 ]
