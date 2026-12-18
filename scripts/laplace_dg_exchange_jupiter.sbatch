@@ -4,7 +4,6 @@
 #SBATCH --partition=booster
 #SBATCH --nodes=2
 #SBATCH --ntasks-per-node=4
-#SBATCH --cpus-per-task=72
 #SBATCH --threads-per-core=1
 #SBATCH --gres=gpu:4
 #SBATCH --time=03:00:00
