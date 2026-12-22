@@ -253,11 +253,11 @@ constexpr int ogden_level = NEWTON_ELASTICITY_OGDEN_LEVEL;
 static_assert(ogden_level >= 0 && ogden_level <= 5, "Ogden storage level 0..5");
 
 template <int dim, typename Number>
-using OgdenStored = Portable::OgdenMaterial<
-  dim,
-  Number,
-  Portable::EigenSolver::closed_form,
-  static_cast<Portable::OgdenLinearization>(ogden_level == 0 ? 0 : ogden_level - 1)>;
+using OgdenStored = Portable::OgdenMaterial<dim,
+                                            Number,
+                                            Portable::EigenSolver::closed_form,
+                                            static_cast<Portable::OgdenLinearization>(
+                                              ogden_level == 0 ? 0 : ogden_level - 1)>;
 
 template <int dim, typename Number>
 using OgdenForLevel =
@@ -322,11 +322,13 @@ struct Options
   unsigned int   newton_max           = 30;
 
   // --surface-tension: none, constant or wiechert; time of load step k: k dt
-  std::string        surface_tension       = "none";
-  bool               surface_tangent       = true;
+  std::string surface_tension = "none";
+  bool        surface_tangent = true;
   // experiment: the surface tension tangent also on the finest p-level
   // 1: the finest only, 2 (=all): every p-level
   unsigned int       surface_pmg           = 0;
+  bool               surface_amg           = false;
+  bool               coarse_matrix_check   = false;
   double             surface_tension_value = 22.;
   types::boundary_id surface_tension_id    = 6;
   double             time_step             = 0.;
@@ -429,7 +431,7 @@ run(const Options &options, const Material &material, const std::string &materia
 
   // a mesh file with --stretch or --deformation-path: the faces at the upper
   // bounds are prescribed
-  const bool has_path    = !options.path_times.empty();
+  const bool has_path = !options.path_times.empty();
   const bool has_stretch =
     !mesh_file.empty() && (stretch.norm() != 0. || has_path || options.gradient.norm() != 0.);
   AssertThrow(!has_path || (!mesh_file.empty() && options.time_step > 0. && stretch.norm() == 0. &&
@@ -447,7 +449,7 @@ run(const Options &options, const Material &material, const std::string &materia
               ExcMessage("--periodic needs --mesh and g = 0, one of --stretch, --gradient and "
                          "--deformation-path, and no --no-predictor, --stretch-field"));
 
-  const MPI_Comm comm = MPI_COMM_WORLD;
+  const MPI_Comm     comm = MPI_COMM_WORLD;
   ConditionalOStream pcout(std::cout, Utilities::MPI::this_mpi_process(comm) == 0);
 
   // the whole run; time_setup: up to the first load step
@@ -897,6 +899,26 @@ run(const Options &options, const Material &material, const std::string &materia
         }
       pcout << "surface tension tangent on " << pmg_surfaces.size() << " of " << n_levels
             << " p-levels (--surface-pmg)" << std::endl;
+    }
+
+  // --surface-amg: gamma and dgamma/dS of the fine residual per face
+  if (options.surface_amg)
+    {
+      AssertThrow(surface && pmg && options.surface_tangent,
+                  ExcMessage("--surface-amg needs --surface-tension, --pmg and its tangent"));
+      pmg->set_coarse_surface_term(
+        options.surface_tension_id,
+        [&surface](std::vector<std::array<double, 2>> &tension, Tensor<2, dim> &H)
+        {
+          const auto values =
+            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                surface->linearization_tension_values());
+          tension.resize(values.extent(0));
+          for (unsigned int f = 0; f < tension.size(); ++f)
+            tension[f] = {{double(values(f, 0)), double(values(f, 1))}};
+          H = surface->get_macroscopic_gradient();
+        });
+      pcout << "surface tension tangent in the AMG matrix (--surface-amg)" << std::endl;
     }
 
   setup_part.emplace("setup: body force");
@@ -1422,6 +1444,9 @@ run(const Options &options, const Material &material, const std::string &materia
                 else
                   pmg->update(u, rebuild_amg);
               }
+              if (options.coarse_matrix_check && rebuild_amg)
+                pcout << "  AMG matrix against the level 0 operator: relative difference "
+                      << pmg->coarse_matrix_difference() << std::endl;
               if (n_cg_total == 0)
                 SolverTimings::memory("after the first update of the preconditioner");
               if (rebuild_amg)
@@ -1781,6 +1806,10 @@ main(int argc, char *argv[])
                         options.surface_tension == "wiechert",
                       ExcMessage("--surface-tension: none, constant or wiechert"));
         }
+      else if (a == "--surface-amg")
+        options.surface_amg = true;
+      else if (a == "--coarse-matrix-check")
+        options.coarse_matrix_check = true;
       else if (a == "--surface-pmg")
         options.surface_pmg = 1;
       else if (a == "--surface-pmg=all")
@@ -1948,7 +1977,7 @@ main(int argc, char *argv[])
       const double lame_lambda = E * nu / ((1. + nu) * (1. - 2. * nu)),
                    lame_mu     = E / (2. * (1. + nu));
       const Portable::SaintVenantKirchhoffMaterial<dim, Number> material{lame_lambda, lame_mu};
-      const std::string description =
+      const std::string                                         description =
         "SVK lambda=" + std::to_string(lame_lambda) + " mu=" + std::to_string(lame_mu);
       if (options.periodic)
         return run_degree(
@@ -1973,8 +2002,8 @@ main(int argc, char *argv[])
       const OgdenForLevel<dim, Number> material(base);
       std::ostringstream               description;
       description << "Ogden mu1=" << base.mu1 << " alpha1=" << base.alpha1 << " mu2=" << base.mu2
-                  << " alpha2=" << base.alpha2 << " kappa=" << base.kappa
-                  << " storage level " << ogden_level;
+                  << " alpha2=" << base.alpha2 << " kappa=" << base.kappa << " storage level "
+                  << ogden_level;
       if (options.periodic)
         return run_degree(PeriodicOgden<dim, Number>(
                             Portable::AffineGradientMaterial<dim, Number, OgdenStored<dim, Number>>(
