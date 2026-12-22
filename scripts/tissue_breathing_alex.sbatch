@@ -1,0 +1,150 @@
+#!/bin/bash -l
+#SBATCH --job-name=tissue-breathing
+#SBATCH --partition=a100
+#SBATCH --nodes=1
+#SBATCH --gres=gpu:a100:4
+#SBATCH --ntasks=4
+#SBATCH --cpus-per-task=16
+#SBATCH --time=06:00:00
+#SBATCH --output=tissue-breathing-alex-%j.out
+
+# The breathing protocol of ExaDG's alveolar_tissue (input_surfactant.json) on the tetrahedral tissue mesh
+# L30_smooth_tet.msh (2.78M tetrahedra, micrometres: --mesh-scale=1e-3) with source/newton_elasticity_tet:
+# Ogden, Wiechert surfactant scaled by 0.4, symmetry conditions on the box, dt = 0.125; 40 steps to the stretch
+# 1.1856 while gamma ramps to gamma_eq (t_eq = 5), then CYCLES breathing cycles of T = 4 with
+# J(t) = 1 + 0.15 (1 - cos(2 pi (t - 5) / T)) / 2, F = 1.1856 J^(1/3) I. GMRES to 1e-3, Newton to 1e-6, the AMG
+# rebuilt at the first Newton iteration of each step (as ExaDG). Per degree the runs VARIANTS:
+#   none      the preconditioner without the surface tension
+#   positive  the positive part of its tangent in the AMG matrix (--surface-amg=positive, as ExaDG), and all
+#             of it in the smoothers of the p-levels above degree 1 (--surface-pmg=all)
+#   full      all of it in the AMG matrix (--surface-amg) and the smoothers
+# The table: Newton and GMRES iterations and the time per run; then P11, the area and the mean surface tension
+# at the end of each cycle. Last line: "failed: N".
+#
+#   SRC=$HOME/codes/dealiiX-portable-multigrid   clone that has COMMIT; on the login node first
+#     git -C $SRC fetch https://github.com/iprusak/dealiiX-portable-multigrid.git tet-surface-amg-experiment
+#   COMMIT=FETCH_HEAD   TEST_DIR=$HOME/codes/tissue-runs/tissue-$SLURM_JOB_ID (must not exist yet; nothing is
+#     deleted)
+#   MESH=$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh   MESH_SCALE=1e-3
+#   DEGREES="1"   VARIANTS="none positive full"   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
+#   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
+#   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
+
+ENV=${ENV:-$HOME/sw/env-alex-a100-float.sh}
+source "$ENV"
+SRC=${SRC:-$HOME/codes/dealiiX-portable-multigrid}
+COMMIT=${COMMIT:-FETCH_HEAD}
+TEST_DIR=${TEST_DIR:-$HOME/codes/tissue-runs/tissue-${SLURM_JOB_ID:-$$}}
+MESH=${MESH:-$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh}
+MESH_SCALE=${MESH_SCALE:-1e-3}
+DEAL_II=${DEAL_II:-$HOME/sw/dealii/dealii-trilinos-float-a100}
+DEGREES=${DEGREES:-"1"}
+VARIANTS=${VARIANTS:-"none positive full"}
+CYCLES=${CYCLES:-2}
+RANKS=${RANKS:-4}
+RUN_TIMEOUT=${RUN_TIMEOUT:-6000}
+AMG_NUMBER=${AMG_NUMBER:-float}
+PROGRAM=${PROGRAM:-}
+DRY_RUN=${DRY_RUN:-}
+export OMP_NUM_THREADS=1
+
+echo "$(hostname)   $(date)"
+echo "TEST_DIR=$TEST_DIR"
+if [ -z "$DRY_RUN" ]; then
+  echo "OMPI_CXX=$OMPI_CXX"
+  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+  [ -f "$MESH" ] || { echo "no mesh $MESH"; exit 1; }
+  [ -d "$DEAL_II" ] || { echo "no deal.II $DEAL_II"; exit 1; }
+  [ -x "$OMPI_CXX" ] || { echo "OMPI_CXX=$OMPI_CXX is not nvcc_wrapper: no device code"; exit 1; }
+fi
+
+mkdir -p "$(dirname "$TEST_DIR")" || exit 1
+mkdir "$TEST_DIR" || exit 1
+mkdir "$TEST_DIR/run" || exit 1
+
+if [ -n "$DRY_RUN" ]; then
+  echo "===== dry run: no build, the commands only"
+  PROGRAM=${PROGRAM:-program}
+elif [ -n "$PROGRAM" ]; then
+  [ -x "$PROGRAM" ] || { echo "no program $PROGRAM"; exit 1; }
+  echo "===== no build: PROGRAM=$PROGRAM"
+  ls -l "$PROGRAM"
+else
+  commit=$(git -C "$SRC" rev-parse --verify "$COMMIT^{commit}") || exit 1
+  git -C "$SRC" log -1 --format='commit %H %s' "$commit"
+  mkdir "$TEST_DIR/src" || exit 1
+  git -C "$SRC" archive "$commit" | tar -x -C "$TEST_DIR/src" || exit 1
+
+  echo "===== build   $(date)"
+  cmake -S "$TEST_DIR/src/source/newton_elasticity_tet" -B "$TEST_DIR/build" \
+    -DDEAL_II_DIR="$DEAL_II" -DCMAKE_CXX_COMPILER=${CXX_COMPILER:-mpicxx} -DCMAKE_BUILD_TYPE=Release \
+    -DNEWTON_ELASTICITY_PMG_NUMBER=float -DNEWTON_ELASTICITY_AMG_NUMBER=$AMG_NUMBER \
+    -DNEWTON_ELASTICITY_LINEARIZATION_FLOAT=ON > "$TEST_DIR/build.log" 2>&1 &&
+    cmake --build "$TEST_DIR/build" -j ${SLURM_CPUS_PER_TASK:-16} >> "$TEST_DIR/build.log" 2>&1 ||
+    { tail -n 40 "$TEST_DIR/build.log"; echo "FAILED: build"; exit 1; }
+  echo "built   $(date)"
+  PROGRAM=$TEST_DIR/build/program
+fi
+
+cd "$TEST_DIR/run" || exit 1
+
+# one waypoint per time step: the ramp (reached one step before t_eq, held), then the cycles
+python3 - "$CYCLES" > path.txt <<'PY' || exit 1
+import math, sys
+cycles = int(sys.argv[1])
+stretch, amplitude, period, dt, t_eq = 1.1856311014966876, 0.15, 4., 0.125, 5.
+way = ["0:1", f"{t_eq - dt!r}:{stretch!r}", f"{t_eq!r}:{stretch!r}"]
+for k in range(1, round(cycles * period / dt) + 1):
+    J = 1. + amplitude * (1. - math.cos(2. * math.pi * k * dt / period)) / 2.
+    way.append(f"{t_eq + k * dt!r}:{stretch * J ** (1. / 3.)!r}")
+print(";".join(way), end="")
+PY
+echo "path: $(tr ';' '\n' < path.txt | wc -l) waypoints up to t = $(tr ';' '\n' < path.txt | tail -n 1 | cut -d: -f1)"
+
+failed=0
+names=""
+PROTOCOL="0 1 0 1e-3 --outer=gmres --surface-tension=wiechert --surfactant-scaling=0.4 --time-step=0.125
+  --equilibration-time=5 --smoothing-degree=5 --amg-every=1000 --extrapolate --cg-abs=1e-6 --newton-abs=1e-6
+  --newton-rel=1e-6 --device-memory --material=ogden --pmg --coarse=amg --macroscopic --mesh-scale=$MESH_SCALE"
+
+for p in $DEGREES; do
+  for v in $VARIANTS; do
+    case $v in none) opt= ;; positive) opt="--surface-pmg=all --surface-amg=positive" ;;
+      full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
+    name=tissue-p$p-$v
+    names="$names $name"
+    echo; echo "--------------- $name   $(date)"
+    if [ -n "$DRY_RUN" ]; then
+      echo mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $opt "--deformation-path=<path.txt>" --mesh="$MESH"
+      continue
+    fi
+    timeout -k 20 $RUN_TIMEOUT mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $opt \
+      "--deformation-path=$(cat path.txt)" --mesh="$MESH" > $name.log 2>&1
+    status=$?
+    if [ $status -ne 0 ]; then
+      echo "$name: exit $status after $(grep -c '^load step' $name.log) steps"; tail -n 30 $name.log
+      failed=$((failed + 1))
+    else
+      grep -E "^Newton:|^surface tension:|p-levels|AMG matrix \(|^max \|u\||^time: total" $name.log
+      grep -E "^AMG hierarchies built" $name.log
+    fi
+  done
+done
+
+echo; echo "=============== summary   $(date)"
+printf "%-20s %6s %9s %7s %8s   %s\n" run steps "total [s]" Newton GMRES "t: P11, area / S0, mean gamma at the end of the ramp and of each cycle"
+for name in $names; do
+  [ -f $name.log ] || continue
+  awk -v name=$name '
+    /^load step/ { ++steps }
+    /^max \|u\|/ { for (i = 1; i <= NF; ++i) { if ($i == "Newton") newton = $(i + 2); if ($i == "CG" && gmres == "") gmres = $(i + 2) }
+                   sub(",", "", newton); sub(",", "", gmres) }
+    /^time: total/ { total = $3 }
+    /^  macroscopic:/ { for (i = 1; i <= NF; ++i) { if ($i == "P") p11 = $(i + 1); if ($i == "area") { a0 = $(i + 1); a = $(i + 3) } }
+                        if (steps >= 40 && (steps - 40) % 32 == 0)
+                          points = points sprintf("  %g: %.5g, %.4f, %.4f", steps * 0.125, p11, a / a0, $NF) }
+    END { printf "%-20s %6d %9s %7s %8s %s\n", name, steps, total, newton, gmres, points }' $name.log
+done
+
+echo; echo "logs in $TEST_DIR/run   $(date)"
+echo "failed: $failed"
