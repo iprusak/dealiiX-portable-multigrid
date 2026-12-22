@@ -132,6 +132,57 @@ public:
                      std::function<void(VectorType &, const VectorType &)> vmult_add,
                      std::function<void(const VectorType &)>               linearize);
 
+  // the surface tension tangent in the matrix of the AMG (assembled on the
+  // host): gamma and dgamma/dS per face and H from linearization, see
+  // TangentMueLu::SurfaceTerm
+  void
+  set_coarse_surface_term(
+    const types::boundary_id                                                    boundary_id,
+    std::function<void(std::vector<std::array<double, 2>> &, Tensor<2, dim> &)> linearization)
+  {
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+    AssertThrow(coarse_amg, ExcMessage("The surface term in the AMG needs --coarse=amg(-cg)."));
+    coarse_amg->surface_term = typename TangentMueLu<dim, Number, AMGMaterial>::SurfaceTerm{
+      boundary_id,
+      levels[0].matrix->get_dof_handler().get_fe().degree + 1,
+      std::move(linearization)};
+#else
+    (void)boundary_id;
+    (void)linearization;
+    AssertThrow(false, ExcMessage("The surface term in the AMG needs MueLu."));
+#endif
+  }
+
+  // |A v - K_0 v| / |K_0 v| on the free DoFs for a pseudo-random v: the
+  // matrix of the AMG against the level 0 operator (with its addition)
+  double
+  coarse_matrix_difference() const
+  {
+#ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
+    AssertThrow(coarse_amg, ExcMessage("No AMG."));
+    VectorType v, y_matrix, y_level;
+    v.reinit(solution[0], true);
+    y_matrix.reinit(solution[0], true);
+    y_level.reinit(solution[0], true);
+    {
+      const IndexSet                         owned = v.locally_owned_elements();
+      LinearAlgebra::ReadWriteVector<Number> rw(owned);
+      for (const auto i : owned)
+        rw(i) = Number(std::sin(0.7 * double(i) + 0.3) + 0.5 * std::cos(1.3 * double(i)));
+      v.import_elements(rw, VectorOperation::insert);
+    }
+    coarse_amg->mask_constrained(v);
+    coarse_amg->matrix_vmult(y_matrix, v);
+    levels[0].matrix->vmult(y_level, v);
+    coarse_amg->mask_constrained(y_level);
+    const double norm = y_level.l2_norm();
+    y_matrix -= y_level;
+    return y_matrix.l2_norm() / norm;
+#else
+    return 0.;
+#endif
+  }
+
   const DoFHandler<dim> &
   level_dof_handler(const unsigned int l) const
   {
@@ -445,12 +496,12 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
       AssertThrow(levels[0].degree == 1,
                   ExcMessage("The AMG coarse solver needs a level of degree 1."));
-      coarse_amg = std::make_unique<TangentMueLu<dim, Number, AMGMaterial>>(
-        *levels[0].matrix,
-        *levels[0].transfer_constraints,
-        amg_material,
-        *Levels::make_mapping(),
-        Levels::make_quadrature());
+      coarse_amg =
+        std::make_unique<TangentMueLu<dim, Number, AMGMaterial>>(*levels[0].matrix,
+                                                                 *levels[0].transfer_constraints,
+                                                                 amg_material,
+                                                                 *Levels::make_mapping(),
+                                                                 Levels::make_quadrature());
       if (Levels::cell_assembly)
         {
           coarse_amg->cell_assembler   = levels[0].assemble_cells;

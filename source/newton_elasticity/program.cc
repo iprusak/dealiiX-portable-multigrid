@@ -330,11 +330,13 @@ struct Options
   unsigned int   newton_max           = 30;
 
   // --surface-tension: none, constant or wiechert; time of load step k: k dt
-  std::string        surface_tension       = "none";
-  bool               surface_tangent       = true;
+  std::string surface_tension = "none";
+  bool        surface_tangent = true;
   // experiment: the surface tension tangent also on the finest p-level
   // 1: the finest only, 2 (=all): every p-level
   unsigned int       surface_pmg           = 0;
+  bool               surface_amg           = false;
+  bool               coarse_matrix_check   = false;
   double             surface_tension_value = 22.;
   types::boundary_id surface_tension_id    = 6;
   double             time_step             = 0.;
@@ -910,6 +912,26 @@ run(const Options &options, const Material &material, const std::string &materia
             << " p-levels (--surface-pmg)" << std::endl;
     }
 
+  // --surface-amg: gamma and dgamma/dS of the fine residual per face
+  if (options.surface_amg)
+    {
+      AssertThrow(surface && pmg && options.surface_tangent,
+                  ExcMessage("--surface-amg needs --surface-tension, --pmg and its tangent"));
+      pmg->set_coarse_surface_term(
+        options.surface_tension_id,
+        [&surface](std::vector<std::array<double, 2>> &tension, Tensor<2, dim> &H)
+        {
+          const auto values =
+            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                surface->linearization_tension_values());
+          tension.resize(values.extent(0));
+          for (unsigned int f = 0; f < tension.size(); ++f)
+            tension[f] = {{double(values(f, 0)), double(values(f, 1))}};
+          H = surface->get_macroscopic_gradient();
+        });
+      pcout << "surface tension tangent in the AMG matrix (--surface-amg)" << std::endl;
+    }
+
   setup_part.emplace("setup: body force");
   if (g != 0.)
     {
@@ -1460,6 +1482,9 @@ run(const Options &options, const Material &material, const std::string &materia
                 else
                   pmg->update(u, rebuild_amg);
               }
+              if (options.coarse_matrix_check && rebuild_amg)
+                pcout << "  AMG matrix against the level 0 operator: relative difference "
+                      << pmg->coarse_matrix_difference() << std::endl;
               if (n_cg_total == 0)
                 SolverTimings::memory("after the first update of the preconditioner");
               if (rebuild_amg)
@@ -1859,6 +1884,10 @@ main(int argc, char *argv[])
                         options.surface_tension == "wiechert",
                       ExcMessage("--surface-tension: none, constant or wiechert"));
         }
+      else if (a == "--surface-amg")
+        options.surface_amg = true;
+      else if (a == "--coarse-matrix-check")
+        options.coarse_matrix_check = true;
       else if (a == "--surface-pmg")
         options.surface_pmg = 1;
       else if (a == "--surface-pmg=all")
