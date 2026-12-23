@@ -20,16 +20,18 @@
 #   full      all of it in the AMG matrix (--surface-amg) and the smoothers
 # ADAPTIVE: 0 rebuilds the AMG in each step; f > 0 keeps it over the steps until a solve needs f times the
 # GMRES iterations per digit of the first solve after the last rebuild (--amg-adaptive=f).
+# SURFACE_ASSEMBLY: the surface term of the AMG matrix on the device, on the host, or both with the largest
+# difference per rebuild (check); --surface-amg-assembly.
 # The table: Newton and GMRES iterations, AMG rebuilds and the time per run; then P11, the area and the mean surface tension
 # at the end of each cycle. Last line: "failed: N".
 #
 #   SRC=$HOME/codes/dealiiX-portable-multigrid   clone that has COMMIT; on the login node first
-#     git -C $SRC fetch https://github.com/iprusak/dealiiX-portable-multigrid.git tet-surface-amg-experiment
+#     git -C $SRC fetch https://github.com/iprusak/dealiiX-portable-multigrid.git surface-amg-device
 #   COMMIT=FETCH_HEAD   TEST_DIR=$HOME/codes/tissue-runs/tissue-$SLURM_JOB_ID (must not exist yet; nothing is
 #     deleted)
 #   MESH=$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh   MESH_SCALE=1e-3
 #   DEGREES="1"   VARIANTS="positive" (none stalls on this mesh at step 3; full: fewer iterations, slower)
-#   ADAPTIVE="0 1.5 2 3"   CYCLES=2   RANKS=4   RUN_TIMEOUT=1200 (degree 1: 8-10 min per run on 4 A100;
+#   ADAPTIVE="0 1.5 2 3"   SURFACE_ASSEMBLY="device"   CYCLES=2   RANKS=4   RUN_TIMEOUT=1200 (degree 1: 8-10 min per run on 4 A100;
 #     raise it and --time for degree 2 or more cycles)
 #   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
 #   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
@@ -45,6 +47,7 @@ DEAL_II=${DEAL_II:-$HOME/sw/dealii/dealii-trilinos-float-a100}
 DEGREES=${DEGREES:-"1"}
 VARIANTS=${VARIANTS:-"positive"}
 ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
+SURFACE_ASSEMBLY=${SURFACE_ASSEMBLY:-"device"}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
@@ -116,10 +119,12 @@ for p in $DEGREES; do
   for v in $VARIANTS; do
     case $v in none) opt= ;; positive) opt="--surface-pmg=all --surface-amg=positive" ;;
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
-    for f in $ADAPTIVE; do
+    for f in $ADAPTIVE; do for s in $SURFACE_ASSEMBLY; do
       name=tissue-p$p-$v
       run_opt=$opt
       [ "$f" = 0 ] || { name=$name-a$f; run_opt="$opt --amg-adaptive=$f"; }
+      [ $v = none ] || run_opt="$run_opt --surface-amg-assembly=$s"
+      [ $s = device ] || name=$name-$s
       names="$names $name"
       echo; echo "--------------- $name   $(date)"
       if [ -n "$DRY_RUN" ]; then
@@ -134,14 +139,16 @@ for p in $DEGREES; do
         failed=$((failed + 1))
       else
         grep -E "^Newton:|^surface tension:|p-levels|AMG matrix \(|^max \|u\||^time: total" $name.log
-        grep -E "^AMG hierarchies built" $name.log
+        grep -E "^AMG hierarchies built|update: AMG" $name.log
+        grep "surface term on the device" $name.log | awk '{ ++n; if ($NF + 0 >= worst) { worst = $NF + 0; line = $0 } }
+          END { if (n) print n " rebuilds checked, the largest difference:" line }'
       fi
-    done
+    done; done
   done
 done
 
 echo; echo "=============== summary   $(date)"
-printf "%-24s %6s %9s %7s %8s %6s   %s\n" run steps "total [s]" Newton GMRES AMG "t: P11, area / S0, mean gamma at the end of the ramp and of each cycle"
+printf "%-30s %6s %9s %7s %8s %6s   %s\n" run steps "total [s]" Newton GMRES AMG "t: P11, area / S0, mean gamma at the end of the ramp and of each cycle"
 for name in $names; do
   [ -f $name.log ] || continue
   awk -v name=$name '
@@ -153,7 +160,7 @@ for name in $names; do
     /^  macroscopic:/ { for (i = 1; i <= NF; ++i) { if ($i == "P") p11 = $(i + 1); if ($i == "area") { a0 = $(i + 1); a = $(i + 3) } }
                         if (steps >= 40 && (steps - 40) % 32 == 0)
                           points = points sprintf("  %g: %.5g, %.4f, %.4f", steps * 0.125, p11, a / a0, $NF) }
-    END { printf "%-24s %6d %9s %7s %8s %6s %s\n", name, steps, total, newton, gmres, built, points }' $name.log
+    END { printf "%-30s %6d %9s %7s %8s %6s %s\n", name, steps, total, newton, gmres, built, points }' $name.log
 done
 
 echo; echo "logs in $TEST_DIR/run   $(date)"
