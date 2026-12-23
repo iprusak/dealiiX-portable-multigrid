@@ -200,6 +200,8 @@ struct Options
   bool         coarse_matrix_check = false;
   // experiment: per Newton iteration, the faces in each case of the kinetics
   bool surface_branches = false;
+  // experiment: per Newton iteration, |R + J du| and J du against differences of R
+  bool tangent_check = false;
 
   // --deformation-path: times and diagonals of F
   std::vector<double>         path_times;
@@ -795,8 +797,8 @@ run(const Options &options, const Material &material, const std::string &materia
   unsigned int n_newton_total = 0, n_cg_total = 0, n_coarse_total = 0, n_step_cuts = 0,
                n_time_step_halvings = 0;
 
-  // --amg-adaptive: CG iterations per digit of the first solve after the last
-  // rebuild of the AMG hierarchy (0: none yet), and whether to rebuild next
+  // --amg-adaptive: CG iterations per digit of the solve with the new AMG
+  // hierarchy (0: none yet), and whether to rebuild next
   double       amg_reference_rate = 0.;
   bool         amg_rebuild_next   = true;
   unsigned int n_amg_rebuilds     = 0;
@@ -1302,12 +1304,14 @@ run(const Options &options, const Material &material, const std::string &materia
               const double digits =
                 std::log10(control.initial_value() / std::max(control.last_value(), 1e-300));
               const double rate = control.last_step() / std::max(digits, 1e-3);
-              // the reference from a solve over 3 digits; compared with it:
-              // those and the long solves
-              if (digits >= 3. && amg_reference_rate == 0.)
-                amg_reference_rate = rate;
+              // the reference from the solve with the new hierarchy; compared
+              // with it: the solves over 3 digits and the long ones (a short
+              // solve counts as one digit)
+              const double compared = control.last_step() / std::max(digits, 1.);
+              if (rebuild_amg)
+                amg_reference_rate = compared;
               else if ((digits >= 3. || control.last_step() >= 20) && amg_reference_rate > 0. &&
-                       rate > options.amg_adaptive * amg_reference_rate)
+                       compared > options.amg_adaptive * amg_reference_rate)
                 amg_rebuild_next = true;
               pcout << " [" << std::setprecision(3) << rate << " per digit"
                     << (rebuild_amg ? ", AMG rebuilt" : "") << "]" << std::setprecision(6);
@@ -1325,6 +1329,32 @@ run(const Options &options, const Material &material, const std::string &materia
               n_coarse_total += pmg->n_coarse_iterations;
             }
           pcout << std::endl;
+          if (options.tangent_check)
+            {
+              // residual = -R(u), J du = -R(u) solved; then R at u + eps du
+              // (the linearization is that of the last residual: redone below)
+              VectorType J_du(du), minus_R(residual), u_saved(u), difference(du);
+              timed_tangent.vmult(J_du, du);
+              J_du.scale(free_mask);
+              difference = J_du;
+              difference -= minus_R;
+              pcout
+                << "        tangent check: |R + J du| / |R| = " << std::scientific
+                << std::setprecision(2) << difference.l2_norm() / minus_R.l2_norm()
+                << ", |(R(u + eps du) - R(u)) / eps - J du| / |J du| for eps = 1e-2, 1e-4, 1e-6:";
+              for (const double eps : {1e-2, 1e-4, 1e-6})
+                {
+                  u.add(eps, du);
+                  compute_residual(load);
+                  difference = residual;
+                  difference += minus_R;
+                  difference *= 1. / eps;
+                  difference -= J_du;
+                  pcout << " " << difference.l2_norm() / J_du.l2_norm();
+                  u = u_saved;
+                }
+              pcout << std::defaultfloat << std::setprecision(6) << std::endl;
+            }
           if (n_cg_total == 0)
             SolverTimings::memory("after the first linear solve");
           n_cg_total += control.last_step();
@@ -1540,6 +1570,8 @@ main(int argc, char *argv[])
         options.coarse_matrix_check = true;
       else if (a == "--surface-branches")
         options.surface_branches = true;
+      else if (a == "--tangent-check")
+        options.tangent_check = true;
       else if (a == "--surface-pmg")
         options.surface_pmg = 1;
       else if (a == "--surface-pmg=all")
