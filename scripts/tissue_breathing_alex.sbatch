@@ -13,12 +13,14 @@
 # Ogden, Wiechert surfactant scaled by 0.4, symmetry conditions on the box, dt = 0.125; 40 steps to the stretch
 # 1.1856 while gamma ramps to gamma_eq (t_eq = 5), then CYCLES breathing cycles of T = 4 with
 # J(t) = 1 + 0.15 (1 - cos(2 pi (t - 5) / T)) / 2, F = 1.1856 J^(1/3) I. GMRES to 1e-3, Newton to 1e-6, the AMG
-# rebuilt at the first Newton iteration of each step (as ExaDG). Per degree the runs VARIANTS:
+# rebuilt at the first Newton iteration of each step (as ExaDG). Per degree the runs VARIANTS x ADAPTIVE:
 #   none      the preconditioner without the surface tension
 #   positive  the positive part of its tangent in the AMG matrix (--surface-amg=positive, as ExaDG), and all
 #             of it in the smoothers of the p-levels above degree 1 (--surface-pmg=all)
 #   full      all of it in the AMG matrix (--surface-amg) and the smoothers
-# The table: Newton and GMRES iterations and the time per run; then P11, the area and the mean surface tension
+# ADAPTIVE: 0 rebuilds the AMG in each step; f > 0 keeps it over the steps until a solve needs f times the
+# GMRES iterations per digit of the first solve after the last rebuild (--amg-adaptive=f).
+# The table: Newton and GMRES iterations, AMG rebuilds and the time per run; then P11, the area and the mean surface tension
 # at the end of each cycle. Last line: "failed: N".
 #
 #   SRC=$HOME/codes/dealiiX-portable-multigrid   clone that has COMMIT; on the login node first
@@ -26,7 +28,8 @@
 #   COMMIT=FETCH_HEAD   TEST_DIR=$HOME/codes/tissue-runs/tissue-$SLURM_JOB_ID (must not exist yet; nothing is
 #     deleted)
 #   MESH=$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh   MESH_SCALE=1e-3
-#   DEGREES="1"   VARIANTS="positive full" (none stalls on this mesh at step 3)   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
+#   DEGREES="1"   VARIANTS="positive" (none stalls on this mesh at step 3; full: fewer iterations, slower)
+#   ADAPTIVE="0 1.5 2 3"   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
 #   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
 #   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
 
@@ -39,7 +42,8 @@ MESH=${MESH:-$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.ms
 MESH_SCALE=${MESH_SCALE:-1e-3}
 DEAL_II=${DEAL_II:-$HOME/sw/dealii/dealii-trilinos-float-a100}
 DEGREES=${DEGREES:-"1"}
-VARIANTS=${VARIANTS:-"positive full"}
+VARIANTS=${VARIANTS:-"positive"}
+ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-6000}
@@ -111,28 +115,32 @@ for p in $DEGREES; do
   for v in $VARIANTS; do
     case $v in none) opt= ;; positive) opt="--surface-pmg=all --surface-amg=positive" ;;
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
-    name=tissue-p$p-$v
-    names="$names $name"
-    echo; echo "--------------- $name   $(date)"
-    if [ -n "$DRY_RUN" ]; then
-      echo mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $opt "--deformation-path=<path.txt>" --mesh="$MESH"
-      continue
-    fi
-    timeout -k 20 $RUN_TIMEOUT mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $opt \
-      "--deformation-path=$(cat path.txt)" --mesh="$MESH" > $name.log 2>&1
-    status=$?
-    if [ $status -ne 0 ]; then
-      echo "$name: exit $status after $(grep -c '^load step' $name.log) steps"; tail -n 30 $name.log
-      failed=$((failed + 1))
-    else
-      grep -E "^Newton:|^surface tension:|p-levels|AMG matrix \(|^max \|u\||^time: total" $name.log
-      grep -E "^AMG hierarchies built" $name.log
-    fi
+    for f in $ADAPTIVE; do
+      name=tissue-p$p-$v
+      run_opt=$opt
+      [ "$f" = 0 ] || { name=$name-a$f; run_opt="$opt --amg-adaptive=$f"; }
+      names="$names $name"
+      echo; echo "--------------- $name   $(date)"
+      if [ -n "$DRY_RUN" ]; then
+        echo mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $run_opt "--deformation-path=<path.txt>" --mesh="$MESH"
+        continue
+      fi
+      timeout -k 20 $RUN_TIMEOUT mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $run_opt \
+        "--deformation-path=$(cat path.txt)" --mesh="$MESH" > $name.log 2>&1
+      status=$?
+      if [ $status -ne 0 ]; then
+        echo "$name: exit $status after $(grep -c '^load step' $name.log) steps"; tail -n 30 $name.log
+        failed=$((failed + 1))
+      else
+        grep -E "^Newton:|^surface tension:|p-levels|AMG matrix \(|^max \|u\||^time: total" $name.log
+        grep -E "^AMG hierarchies built" $name.log
+      fi
+    done
   done
 done
 
 echo; echo "=============== summary   $(date)"
-printf "%-20s %6s %9s %7s %8s   %s\n" run steps "total [s]" Newton GMRES "t: P11, area / S0, mean gamma at the end of the ramp and of each cycle"
+printf "%-24s %6s %9s %7s %8s %6s   %s\n" run steps "total [s]" Newton GMRES AMG "t: P11, area / S0, mean gamma at the end of the ramp and of each cycle"
 for name in $names; do
   [ -f $name.log ] || continue
   awk -v name=$name '
@@ -140,10 +148,11 @@ for name in $names; do
     /^max \|u\|/ { for (i = 1; i <= NF; ++i) { if ($i == "Newton") newton = $(i + 2); if ($i == "CG" && gmres == "") gmres = $(i + 2) }
                    sub(",", "", newton); sub(",", "", gmres) }
     /^time: total/ { total = $3 }
+    /^AMG hierarchies built/ { built = $NF }
     /^  macroscopic:/ { for (i = 1; i <= NF; ++i) { if ($i == "P") p11 = $(i + 1); if ($i == "area") { a0 = $(i + 1); a = $(i + 3) } }
                         if (steps >= 40 && (steps - 40) % 32 == 0)
                           points = points sprintf("  %g: %.5g, %.4f, %.4f", steps * 0.125, p11, a / a0, $NF) }
-    END { printf "%-20s %6d %9s %7s %8s %s\n", name, steps, total, newton, gmres, points }' $name.log
+    END { printf "%-24s %6d %9s %7s %8s %6s %s\n", name, steps, total, newton, gmres, built, points }' $name.log
 done
 
 echo; echo "logs in $TEST_DIR/run   $(date)"
