@@ -31,6 +31,7 @@
 #   DEGREES="1"   VARIANTS="positive" (none stalls on this mesh at step 3; full: fewer iterations, slower)
 #   ADAPTIVE="0 1.5 2 3"   CYCLES=2   RANKS=4   RUN_TIMEOUT=1200 (degree 1: 8-10 min per run on 4 A100;
 #     raise it and --time for degree 2 or more cycles)
+#   EXTRA=   more options of the driver, e.g. --surface-branches
 #   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
 #   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
 
@@ -50,6 +51,7 @@ RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
 AMG_NUMBER=${AMG_NUMBER:-float}
 PROGRAM=${PROGRAM:-}
+EXTRA=${EXTRA:-}
 DRY_RUN=${DRY_RUN:-}
 export OMP_NUM_THREADS=1
 
@@ -118,8 +120,8 @@ for p in $DEGREES; do
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
     for f in $ADAPTIVE; do
       name=tissue-p$p-$v
-      run_opt=$opt
-      [ "$f" = 0 ] || { name=$name-a$f; run_opt="$opt --amg-adaptive=$f"; }
+      run_opt="$opt $EXTRA"
+      [ "$f" = 0 ] || { name=$name-a$f; run_opt="$run_opt --amg-adaptive=$f"; }
       names="$names $name"
       echo; echo "--------------- $name   $(date)"
       if [ -n "$DRY_RUN" ]; then

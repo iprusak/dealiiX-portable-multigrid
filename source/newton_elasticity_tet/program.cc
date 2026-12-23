@@ -198,6 +198,8 @@ struct Options
   unsigned int surface_pmg         = 0;
   unsigned int surface_amg         = 0;
   bool         coarse_matrix_check = false;
+  // experiment: per Newton iteration, the faces in each case of the kinetics
+  bool surface_branches = false;
 
   // --deformation-path: times and diagonals of F
   std::vector<double>         path_times;
@@ -226,6 +228,64 @@ path_deformation(const Options &options, const double t)
     ++k;
   const double r = (t - times[k]) / (times[k + 1] - times[k]);
   return F[k] + r * (F[k + 1] - F[k]);
+}
+
+
+
+// --surface-branches: the faces in the cases A-D of WiechertSurfactant::advance()
+// (0-3), those that changed case since the last call (4) and those with
+// |Gamma - 1| < 1e-3 (5); previous: the case of each face, 255 at the start
+template <typename States, typename Areas, typename Cases>
+std::array<long, 6>
+surfactant_branches(const Portable::WiechertSurfactant<Number> &model,
+                    const States                               &states,
+                    const Areas                                &areas,
+                    const Number                                dt,
+                    const Cases                                &previous)
+{
+  std::array<long, 6> n{};
+  Kokkos::parallel_reduce(
+    "surfactant branches",
+    Kokkos::RangePolicy<MemorySpace::Default::kokkos_space::execution_space>(0, states.extent(0)),
+    KOKKOS_LAMBDA(
+      const unsigned int face, long &a, long &b, long &c, long &d, long &changed, long &kink) {
+      const Number        Gamma = model.concentration(states(face), areas(face), dt);
+      const unsigned char now   = states(face).concentration < Number(1.) ?
+                                    (Gamma < Number(1.) ? 0 : 1) :
+                                    (Gamma < Number(1.) ? 3 : 2);
+      if (now == 0)
+        {
+          ++a;
+        }
+      else if (now == 1)
+        {
+          ++b;
+        }
+      else if (now == 2)
+        {
+          ++c;
+        }
+      else
+        {
+          ++d;
+        }
+      if (previous(face) != 255 && previous(face) != now)
+        {
+          ++changed;
+        }
+      if (Kokkos::abs(Gamma - Number(1.)) < Number(1e-3))
+        {
+          ++kink;
+        }
+      previous(face) = now;
+    },
+    n[0],
+    n[1],
+    n[2],
+    n[3],
+    n[4],
+    n[5]);
+  return n;
 }
 
 
@@ -766,6 +826,25 @@ run(const Options &options, const Material &material, const std::string &materia
       surface->add_residual(residual, u, Portable::ConstantSurfaceTension<Number>{ramped_gamma()});
   };
 
+  // --surface-branches, for the areas of the last residual
+  Kokkos::View<unsigned char *, MemorySpace::Default::kokkos_space> surface_cases;
+  const auto                                                        print_surface_branches = [&]()
+  {
+    if (!(options.surface_branches && wiechert && time >= options.equilibration_time))
+      return;
+    if (surface_cases.extent(0) != surface->n_faces())
+      {
+        surface_cases = decltype(surface_cases)("surfactant cases", surface->n_faces());
+        Kokkos::deep_copy(surface_cases, static_cast<unsigned char>(255));
+      }
+    auto n = surfactant_branches(
+      surfactant, surfactant_states, surface->areas(), time_step, surface_cases);
+    const std::array<long, 6> local = n;
+    Utilities::MPI::sum(ArrayView<const long>(local.data(), 6), comm, ArrayView<long>(n.data(), 6));
+    pcout << "        faces A " << n[0] << " B " << n[1] << " C " << n[2] << " D " << n[3]
+          << ", changed " << n[4] << ", |Gamma - 1| < 1e-3: " << n[5] << std::endl;
+  };
+
   // R(u) - load F on the free DoFs; NaN where J <= 0 (Ogden)
   const auto compute_residual = [&](const double load)
   {
@@ -870,6 +949,8 @@ run(const Options &options, const Material &material, const std::string &materia
   const auto update_surface_tension = [&]()
   {
     const bool equilibrating = time < options.equilibration_time;
+    if (surface_cases.extent(0) > 0)
+      Kokkos::deep_copy(surface_cases, static_cast<unsigned char>(255));
     pcout << "  surface tension: t = " << time;
     if (wiechert)
       {
@@ -1016,6 +1097,7 @@ run(const Options &options, const Material &material, const std::string &materia
       unsigned int it            = 0;
       for (; it <= max_newton && !failed; ++it)
         {
+          print_surface_branches();
           pcout << "  it " << std::setw(2) << it << "  |R| = " << std::scientific
                 << std::setprecision(3) << residual_norm;
           if (it > 0)
@@ -1456,6 +1538,8 @@ main(int argc, char *argv[])
         options.surface_amg = 2;
       else if (a == "--coarse-matrix-check")
         options.coarse_matrix_check = true;
+      else if (a == "--surface-branches")
+        options.surface_branches = true;
       else if (a == "--surface-pmg")
         options.surface_pmg = 1;
       else if (a == "--surface-pmg=all")
