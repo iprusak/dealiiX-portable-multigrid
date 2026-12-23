@@ -26,7 +26,7 @@
 #   COMMIT=FETCH_HEAD   TEST_DIR=$HOME/codes/tissue-runs/tissue-$SLURM_JOB_ID (must not exist yet; nothing is
 #     deleted)
 #   MESH=$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh   MESH_SCALE=1e-3
-#   DEGREES="1"   VARIANTS="none positive full"   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
+#   DEGREES="1"   VARIANTS="positive full" (none stalls on this mesh at step 3)   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
 #   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
 #   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
 
@@ -39,7 +39,7 @@ MESH=${MESH:-$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.ms
 MESH_SCALE=${MESH_SCALE:-1e-3}
 DEAL_II=${DEAL_II:-$HOME/sw/dealii/dealii-trilinos-float-a100}
 DEGREES=${DEGREES:-"1"}
-VARIANTS=${VARIANTS:-"none positive full"}
+VARIANTS=${VARIANTS:-"positive full"}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-6000}
