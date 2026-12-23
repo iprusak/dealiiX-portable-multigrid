@@ -236,14 +236,16 @@ path_deformation(const Options &options, const double t)
 
 // --surface-branches: the faces in the cases A-D of WiechertSurfactant::advance()
 // (0-3), those that changed case since the last call (4) and those with
-// |Gamma - 1| < 1e-3 (5); previous: the case of each face, 255 at the start
+// |Gamma - 1| < 1e-3 (5); previous: the case of each face, 255 at the start,
+// kept with update = false (a rejected trial point)
 template <typename States, typename Areas, typename Cases>
 std::array<long, 6>
 surfactant_branches(const Portable::WiechertSurfactant<Number> &model,
                     const States                               &states,
                     const Areas                                &areas,
                     const Number                                dt,
-                    const Cases                                &previous)
+                    const Cases                                &previous,
+                    const bool                                  update)
 {
   std::array<long, 6> n{};
   Kokkos::parallel_reduce(
@@ -279,7 +281,10 @@ surfactant_branches(const Portable::WiechertSurfactant<Number> &model,
         {
           ++kink;
         }
-      previous(face) = now;
+      if (update)
+        {
+          previous(face) = now;
+        }
     },
     n[0],
     n[1],
@@ -830,7 +835,7 @@ run(const Options &options, const Material &material, const std::string &materia
 
   // --surface-branches, for the areas of the last residual
   Kokkos::View<unsigned char *, MemorySpace::Default::kokkos_space> surface_cases;
-  const auto                                                        print_surface_branches = [&]()
+  const auto print_surface_branches = [&](const double rejected_step_length = 0.)
   {
     if (!(options.surface_branches && wiechert && time >= options.equilibration_time))
       return;
@@ -839,12 +844,16 @@ run(const Options &options, const Material &material, const std::string &materia
         surface_cases = decltype(surface_cases)("surfactant cases", surface->n_faces());
         Kokkos::deep_copy(surface_cases, static_cast<unsigned char>(255));
       }
-    auto n = surfactant_branches(
-      surfactant, surfactant_states, surface->areas(), time_step, surface_cases);
+    const bool trial = rejected_step_length > 0.;
+    auto       n     = surfactant_branches(
+      surfactant, surfactant_states, surface->areas(), time_step, surface_cases, !trial);
     const std::array<long, 6> local = n;
     Utilities::MPI::sum(ArrayView<const long>(local.data(), 6), comm, ArrayView<long>(n.data(), 6));
-    pcout << "        faces A " << n[0] << " B " << n[1] << " C " << n[2] << " D " << n[3]
-          << ", changed " << n[4] << ", |Gamma - 1| < 1e-3: " << n[5] << std::endl;
+    pcout << "        ";
+    if (trial)
+      pcout << "rejected at step length " << rejected_step_length << ": ";
+    pcout << "faces A " << n[0] << " B " << n[1] << " C " << n[2] << " D " << n[3] << ", changed "
+          << n[4] << ", |Gamma - 1| < 1e-3: " << n[5] << std::endl;
   };
 
   // R(u) - load F on the free DoFs; NaN where J <= 0 (Ogden)
@@ -1383,6 +1392,8 @@ run(const Options &options, const Material &material, const std::string &materia
                   break;
                 }
               const bool finite = std::isfinite(residual_norm);
+              if (finite)
+                print_surface_branches(step_length);
               step_length *= 0.5;
               u.add(-step_length, du);
               residual_norm = compute_residual(load);
