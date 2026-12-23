@@ -5,7 +5,7 @@
 #SBATCH --gres=gpu:a100:4
 #SBATCH --ntasks=4
 #SBATCH --cpus-per-task=16
-#SBATCH --time=06:00:00
+#SBATCH --time=01:30:00
 #SBATCH --output=tissue-breathing-alex-%j.out
 
 # The breathing protocol of ExaDG's alveolar_tissue (input_surfactant.json) on the tetrahedral tissue mesh
@@ -29,7 +29,8 @@
 #     deleted)
 #   MESH=$HOME/codes/lung_application/meshes/real_geometry/L30_smooth_tet.msh   MESH_SCALE=1e-3
 #   DEGREES="1"   VARIANTS="positive" (none stalls on this mesh at step 3; full: fewer iterations, slower)
-#   ADAPTIVE="0 1.5 2 3"   CYCLES=2   RANKS=4   RUN_TIMEOUT=6000
+#   ADAPTIVE="0 1.5 2 3"   CYCLES=2   RANKS=4   RUN_TIMEOUT=1200 (degree 1: 8-10 min per run on 4 A100;
+#     raise it and --time for degree 2 or more cycles)
 #   PROGRAM=   a binary of an earlier job (its TEST_DIR/build/program): no build
 #   ENV=$HOME/sw/env-alex-a100-float.sh   DEAL_II=$HOME/sw/dealii/dealii-trilinos-float-a100 (MueLu in float)
 
@@ -46,7 +47,7 @@ VARIANTS=${VARIANTS:-"positive"}
 ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
-RUN_TIMEOUT=${RUN_TIMEOUT:-6000}
+RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
 AMG_NUMBER=${AMG_NUMBER:-float}
 PROGRAM=${PROGRAM:-}
 DRY_RUN=${DRY_RUN:-}
