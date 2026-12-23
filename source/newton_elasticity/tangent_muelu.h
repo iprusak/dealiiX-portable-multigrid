@@ -412,12 +412,16 @@ public:
 
   double t_assemble = 0., t_setup = 0.;
 
-  // public for nvcc: it has a kernel
+  // public for nvcc: they have kernels. surface_u: with the surface term at
+  // this u in the same pass (one hand-over of the rows of other ranks)
   void
-  assemble_by_cells();
+  assemble_by_cells(const VectorType *surface_u = nullptr);
 
   void
   add_surface_term_on_device(const VectorType &u);
+
+  void
+  run_surface_kernel(const CellAccess &access, const VectorType &u);
 
 private:
   using DeviceSpace  = MemorySpaceType::kokkos_space;
@@ -771,6 +775,13 @@ TangentMueLu<dim, Number, Material>::setup_cells()
       if (cell->is_locally_owned())
         {
           cell->get_dof_indices(dof_indices);
+          // the faces of the surface term add their entries once more
+          unsigned int n_passes = 1;
+          if (surface_term)
+            for (const unsigned int f : cell->face_indices())
+              if (cell->face(f)->at_boundary() &&
+                  cell->face(f)->boundary_id() == surface_term->boundary_id)
+                ++n_passes;
           unsigned int n_free = 0, n_free_other = 0;
           for (auto &index : dof_indices)
             index = level.get_periodic_master(index);
@@ -781,7 +792,7 @@ TangentMueLu<dim, Number, Material>::setup_cells()
                 if (!locally_owned_dofs.is_element(index))
                   ++n_free_other;
               }
-          capacity += static_cast<std::size_t>(n_free) * n_free_other;
+          capacity += static_cast<std::size_t>(n_passes) * n_free * n_free_other;
         }
     AssertThrow(capacity < numbers::invalid_unsigned_int, ExcNotImplemented());
     other_capacity = capacity;
@@ -817,10 +828,12 @@ TangentMueLu<dim, Number, Material>::setup_cells()
 
 template <int dim, typename Number, typename Material>
 void
-TangentMueLu<dim, Number, Material>::assemble_by_cells()
+TangentMueLu<dim, Number, Material>::assemble_by_cells(const VectorType *surface_u)
 {
   if (!cells_ready)
     setup_cells();
+  if (surface_u != nullptr && !surface_ready)
+    setup_surface();
 
   auto &crs = matrix.trilinos_matrix();
   Kokkos::deep_copy(n_other, 0u);
@@ -829,17 +842,24 @@ TangentMueLu<dim, Number, Material>::assemble_by_cells()
     auto       values = crs.getLocalValuesDevice(Tpetra::Access::OverwriteAll);
     Kokkos::deep_copy(values, 0.);
 
-    cell_assembler(CellAccess{cell_rows,
-                              cell_columns,
-                              local.graph.row_map,
-                              local.graph.entries,
-                              values,
-                              cell_global_index,
-                              other_rows,
-                              other_columns,
-                              other_values,
-                              n_other,
-                              other_capacity});
+    const CellAccess access{cell_rows,
+                            cell_columns,
+                            local.graph.row_map,
+                            local.graph.entries,
+                            values,
+                            cell_global_index,
+                            other_rows,
+                            other_columns,
+                            other_values,
+                            n_other,
+                            other_capacity};
+    cell_assembler(access);
+    if (surface_u != nullptr)
+      {
+        Kokkos::fence();
+        const SolverTimings::Scope timing("update: AMG assembly (surface)");
+        run_surface_kernel(access, *surface_u);
+      }
 
     const auto diagonal = constrained_diagonal;
     Kokkos::parallel_for(
@@ -960,18 +980,15 @@ TangentMueLu<dim, Number, Material>::setup_surface()
 
 template <int dim, typename Number, typename Material>
 void
-TangentMueLu<dim, Number, Material>::add_surface_term_on_device(const VectorType &u)
+TangentMueLu<dim, Number, Material>::run_surface_kernel(const CellAccess &access,
+                                                        const VectorType &u)
 {
-  if (!cells_ready)
-    setup_cells();
-  if (!surface_ready)
-    setup_surface();
-
-  std::vector<std::array<double, 2>> tension;
-  Tensor<2, dim>                     H;
-  surface_term->linearization(tension, H);
-  AssertThrow(tension.size() == surface_tension.extent(0), ExcInternalError());
+  Tensor<2, dim> H;
   {
+    const SolverTimings::Scope         timing("update: AMG assembly (surface): tension");
+    std::vector<std::array<double, 2>> tension;
+    surface_term->linearization(tension, H);
+    AssertThrow(tension.size() == surface_tension.extent(0), ExcInternalError());
     const auto mirror = Kokkos::create_mirror_view(surface_tension);
     for (unsigned int f = 0; f < tension.size(); ++f)
       {
@@ -980,40 +997,59 @@ TangentMueLu<dim, Number, Material>::add_surface_term_on_device(const VectorType
       }
     Kokkos::deep_copy(surface_tension, mirror);
   }
+  {
+    // the slaves are read at their masters
+    const SolverTimings::Scope timing("update: AMG assembly (surface): state");
+    surface_state.copy_locally_owned_data_from(u);
+    surface_state.update_ghost_values();
+    Kokkos::fence();
+  }
+  const SolverTimings::Scope timing("update: AMG assembly (surface): kernel");
+  Kokkos::parallel_for("TangentMueLu surface term",
+                       Kokkos::RangePolicy<DeviceSpace::execution_space>(0,
+                                                                         surface_tension.extent(0)),
+                       SurfaceFaceAssembler<dim, CellAccess, Number>{access,
+                                                                     surface_dofs,
+                                                                     surface_components,
+                                                                     surface_gradients,
+                                                                     surface_normals,
+                                                                     surface_JxW,
+                                                                     surface_tension,
+                                                                     surface_state.get_values(),
+                                                                     H,
+                                                                     surface_term->positive_part});
+  Kokkos::fence();
+}
 
-  // the slaves are read at their masters
-  surface_state.copy_locally_owned_data_from(u);
-  surface_state.update_ghost_values();
+
+
+// after another assembly: with its own hand-over of the rows of other ranks
+template <int dim, typename Number, typename Material>
+void
+TangentMueLu<dim, Number, Material>::add_surface_term_on_device(const VectorType &u)
+{
+  if (!cells_ready)
+    setup_cells();
+  if (!surface_ready)
+    setup_surface();
 
   auto &crs = matrix.trilinos_matrix();
   Kokkos::deep_copy(n_other, 0u);
   {
     const auto local  = crs.getLocalMatrixDevice();
     auto       values = crs.getLocalValuesDevice(Tpetra::Access::ReadWrite);
-    Kokkos::parallel_for(
-      "TangentMueLu surface term",
-      Kokkos::RangePolicy<DeviceSpace::execution_space>(0, surface_tension.extent(0)),
-      SurfaceFaceAssembler<dim, CellAccess, Number>{CellAccess{cell_rows,
-                                                               cell_columns,
-                                                               local.graph.row_map,
-                                                               local.graph.entries,
-                                                               values,
-                                                               cell_global_index,
-                                                               other_rows,
-                                                               other_columns,
-                                                               other_values,
-                                                               n_other,
-                                                               other_capacity},
-                                                    surface_dofs,
-                                                    surface_components,
-                                                    surface_gradients,
-                                                    surface_normals,
-                                                    surface_JxW,
-                                                    surface_tension,
-                                                    surface_state.get_values(),
-                                                    H,
-                                                    surface_term->positive_part});
-    Kokkos::fence();
+    run_surface_kernel(CellAccess{cell_rows,
+                                  cell_columns,
+                                  local.graph.row_map,
+                                  local.graph.entries,
+                                  values,
+                                  cell_global_index,
+                                  other_rows,
+                                  other_columns,
+                                  other_values,
+                                  n_other,
+                                  other_capacity},
+                       u);
   }
   send_other_rows();
 }
@@ -1030,6 +1066,9 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
       const SolverTimings::Scope timing("update: AMG assembly (host)");
       assemble_on_host(u);
     }
+  // the surface term in the pass of the cells
+  const bool surface_with_cells =
+    surface_term && assembly == Assembly::cells && surface_term->assembly == Assembly::cells;
   if (assembly != Assembly::host)
     {
       // check: keep the values of the host assembly
@@ -1041,7 +1080,7 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
         }
       {
         const SolverTimings::Scope timing("update: AMG assembly (cells)");
-        assemble_by_cells();
+        assemble_by_cells(surface_with_cells ? &u : nullptr);
       }
       if (assembly == Assembly::check)
         {
@@ -1075,13 +1114,15 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
                       << " constrained rows left out)" << std::endl;
         }
     }
-  if (surface_term && (surface_term->assembly == Assembly::host || !cell_assembler))
+  if (surface_term && !surface_with_cells &&
+      (surface_term->assembly == Assembly::host || !cell_assembler))
     {
       const SolverTimings::Scope timing("update: AMG assembly (surface, host)");
       add_surface_term_on_host(u);
     }
-  else if (surface_term)
+  else if (surface_term && !surface_with_cells)
     {
+      // check, or the cells not on the device: after the cells
       const bool check       = surface_term->assembly == Assembly::check;
       const auto host_values = [this]()
       {
