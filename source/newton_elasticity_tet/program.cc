@@ -42,8 +42,6 @@
 // that driver. Newton stops relative to the first nonzero |R_0| of a step.
 // Needs g = 0.
 //
-// Newton steps are damped as in that driver (--no-damping: J > 0 only).
-//
 // The materials, the stopping criteria and the options of the solver: see
 // source/newton_elasticity (--macroscopic: P and the solid volume after
 // each load step, with --surface-tension the surface part, the alveolar area
@@ -165,7 +163,6 @@ struct Options
   std::string    amg_assembly         = "cells";
   double         first_step           = 1.;
   bool           extrapolate          = false;
-  bool           damping              = true;
   bool           macroscopic          = false;
   bool           output               = false;
   double         amg_adaptive         = 0.;
@@ -1213,28 +1210,20 @@ run(const Options &options, const Material &material, const std::string &materia
           ++n_newton_total;
           previous_norm = residual_norm;
 
-          // u + s du with s = 1, 1/2, ... until J > 0 everywhere and, with
-          // damping (as ExaDG's Newton solver), |R(s)| < (1 - s / 4) |R|
+          // u + s du with s = 1, 1/2, ... until J > 0 everywhere
           u += du;
           double step_length = 1.;
           residual_norm      = compute_residual(load);
-          const auto rejected = [&]() {
-            return !std::isfinite(residual_norm) ||
-                   (options.damping &&
-                    !(residual_norm < (1. - 0.25 * step_length) * previous_norm));
-          };
-          for (unsigned int cut = 0; rejected(); ++cut)
+          for (unsigned int cut = 0; !std::isfinite(residual_norm); ++cut)
             {
               AssertThrow(cut < max_step_cuts,
-                          ExcMessage("no admissible Newton step after " +
-                                     std::to_string(max_step_cuts) + " step cuts"));
-              const bool finite = std::isfinite(residual_norm);
+                          ExcMessage("J <= 0 after " + std::to_string(max_step_cuts) +
+                                     " step cuts"));
               step_length *= 0.5;
               u.add(-step_length, du);
               residual_norm = compute_residual(load);
               ++n_step_cuts;
-              pcout << "        " << (finite ? "|R| not reduced" : "J <= 0") << ": step length "
-                    << step_length << std::endl;
+              pcout << "        J <= 0: step length " << step_length << std::endl;
             }
         }
       AssertThrow(converged, ExcMessage("Newton did not converge"));
@@ -1340,8 +1329,6 @@ main(int argc, char *argv[])
         options.first_step = std::stod(a.substr(13));
       else if (a == "--extrapolate")
         options.extrapolate = true;
-      else if (a == "--no-damping")
-        options.damping = false;
       else if (a == "--macroscopic")
         options.macroscopic = true;
       else if (a == "--output")
@@ -1504,7 +1491,7 @@ main(int argc, char *argv[])
                 << " [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
-                << " [--macroscopic] [--output] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
+                << " [--macroscopic] [--output] [--mesh-scale=s] [--newton-max=N]"
                 << " [--surface-tension=none|constant|wiechert] [--surface-tension-value=gamma]"
                 << " [--surface-tension-id=id] [--surface-tension-tangent=consistent|dead]"
                 << " [--surfactant-scaling=s] [--time-step=dt] [--equilibration-time=t]"
