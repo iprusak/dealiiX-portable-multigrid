@@ -135,6 +135,7 @@ for p in $DEGREES; do
       [ $s = device ] || name=$name-$s
       names="$names $name"
       echo; echo "--------------- $name   $(date)"
+      echo "options: $run_opt"
       if [ -n "$DRY_RUN" ]; then
         echo mpirun -np $RANKS "$PROGRAM" $p $PROTOCOL $run_opt "--deformation-path=<path.txt>" --mesh="$MESH"
         continue
