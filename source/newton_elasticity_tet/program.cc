@@ -201,7 +201,8 @@ struct Options
   // experiment: per Newton iteration, the faces in each case of the kinetics
   bool surface_branches = false;
   // experiment: per Newton iteration, |R + J du| and J du against differences of R
-  bool tangent_check = false;
+  bool tangent_check    = false;
+  bool trial_diagnostic = false;
 
   // --deformation-path: times and diagonals of F
   std::vector<double>         path_times;
@@ -820,7 +821,7 @@ run(const Options &options, const Material &material, const std::string &materia
 
   // the surface tension at the current time: the history of the faces once
   // equilibrated (wiechert)
-  const auto add_surface_tension = [&]()
+  const auto add_surface_tension = [&](VectorType &residual)
   {
     const SolverTimings::Scope timing("residual + linearize: surface tension");
     if (wiechert && time >= options.equilibration_time)
@@ -863,7 +864,7 @@ run(const Options &options, const Material &material, const std::string &materia
     Timer                      timer;
     fine_level.linearize(residual, u);
     if (surface)
-      add_surface_tension();
+      add_surface_tension(residual);
     residual.add(-load, force);
     residual.scale(free_mask);
     const double norm = residual.l2_norm();
@@ -871,6 +872,25 @@ run(const Options &options, const Material &material, const std::string &materia
     time_residual += timer.wall_time();
     return norm;
   };
+
+  // --trial-diagnostic: the surface tension part of the residual at u (the
+  // linearization stays that of u)
+  const auto surface_residual = [&](VectorType &dst)
+  {
+    dst = 0.;
+    add_surface_tension(dst);
+    dst.scale(free_mask);
+  };
+  // the number of DoFs that carry v: |v|^4 / sum_i v_i^4
+  const auto effective_dofs = [](const VectorType &v)
+  {
+    VectorType squares(v);
+    squares.scale(v);
+    const double n = v.l2_norm();
+    return n > 0. ? (n * n / squares.l2_norm()) * (n * n / squares.l2_norm()) : 0.;
+  };
+  VectorType trial_R, trial_R_surface, trial_J_du, trial_J_du_surface;
+  const bool trial_diagnostic = options.trial_diagnostic && surface != nullptr;
 
   // P (row-major) averaged over the box, F = I + load diag(stretch / L), the
   // solid volume reference -> current
@@ -1338,6 +1358,34 @@ run(const Options &options, const Material &material, const std::string &materia
               n_coarse_total += pmg->n_coarse_iterations;
             }
           pcout << std::endl;
+          if (trial_diagnostic)
+            {
+              // R(u), J du and their surface tension parts, for the trial
+              // points below
+              trial_R = residual;
+              trial_R *= -1.;
+              trial_R_surface.reinit(du);
+              surface_residual(trial_R_surface);
+              trial_J_du.reinit(du);
+              timed_tangent.vmult(trial_J_du, du);
+              trial_J_du.scale(free_mask);
+              trial_J_du_surface.reinit(du);
+              if (options.surface_tangent)
+                {
+                  surface_src = du;
+                  surface_src.scale(free_mask);
+                  surface->vmult_add(trial_J_du_surface, surface_src);
+                  trial_J_du_surface.scale(free_mask);
+                }
+              VectorType bulk(trial_J_du);
+              bulk -= trial_J_du_surface;
+              pcout << "        du: max / rms " << std::setprecision(3)
+                    << du.linfty_norm() / (du.l2_norm() / std::sqrt(double(du.size())))
+                    << ", effective DoFs " << effective_dofs(du) << " of " << du.size()
+                    << "; |J du| " << trial_J_du.l2_norm() << " = |bulk " << bulk.l2_norm()
+                    << " + surface " << trial_J_du_surface.l2_norm() << "|" << std::setprecision(6)
+                    << std::endl;
+            }
           if (options.tangent_check)
             {
               // residual = -R(u), J du = -R(u) solved; then R at u + eps du
@@ -1394,6 +1442,27 @@ run(const Options &options, const Material &material, const std::string &materia
               const bool finite = std::isfinite(residual_norm);
               if (finite)
                 print_surface_branches(step_length);
+              if (finite && trial_diagnostic)
+                {
+                  // N = R(u + s du) - R(u) - s J du and its surface part
+                  VectorType remainder(residual), remainder_surface(residual);
+                  surface_residual(remainder_surface);
+                  remainder -= trial_R;
+                  remainder.add(-step_length, trial_J_du);
+                  remainder_surface -= trial_R_surface;
+                  remainder_surface.add(-step_length, trial_J_du_surface);
+                  const double n = remainder.l2_norm();
+                  VectorType   bulk(remainder);
+                  bulk -= remainder_surface;
+                  pcout << "        trial at step length " << step_length
+                        << ": |N| / |s J du| = " << std::setprecision(3)
+                        << n / (step_length * trial_J_du.l2_norm()) << ", bulk "
+                        << bulk.l2_norm() / n << " surface " << remainder_surface.l2_norm() / n
+                        << " of |N|, max / rms "
+                        << remainder.linfty_norm() / (n / std::sqrt(double(remainder.size())))
+                        << ", effective DoFs " << effective_dofs(remainder) << std::setprecision(6)
+                        << std::endl;
+                }
               step_length *= 0.5;
               u.add(-step_length, du);
               residual_norm = compute_residual(load);
@@ -1583,6 +1652,8 @@ main(int argc, char *argv[])
         options.surface_branches = true;
       else if (a == "--tangent-check")
         options.tangent_check = true;
+      else if (a == "--trial-diagnostic")
+        options.trial_diagnostic = true;
       else if (a == "--surface-pmg")
         options.surface_pmg = 1;
       else if (a == "--surface-pmg=all")
