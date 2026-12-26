@@ -26,6 +26,7 @@
 # (--surface-pmg-diagonal=0); it acts from degree 2 on.
 # EIGENVALUES=1: the largest eigenvalue estimate of the smoothers per Newton iteration
 # (--smoother-eigenvalues; finest level first), its range per run after the table.
+# EXTRA: more options for every run, e.g. --smoother-eig-iterations=40.
 # The table: Newton and GMRES iterations, AMG rebuilds and the time per run; then P11, the area and the mean surface tension
 # at the end of each cycle. Last line: "failed: N".
 #
@@ -54,6 +55,7 @@ ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
 SURFACE_ASSEMBLY=${SURFACE_ASSEMBLY:-"device"}
 DIAGONAL=${DIAGONAL:-"1"}
 EIGENVALUES=${EIGENVALUES:-}
+EXTRA=${EXTRA:-}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
@@ -132,6 +134,7 @@ for p in $DEGREES; do
       [ "$f" = 0 ] || { name=$name-a$f; run_opt="$run_opt --amg-adaptive=$f"; }
       [ $v = none ] || run_opt="$run_opt --surface-amg-assembly=$s"
       [ -z "$EIGENVALUES" ] || run_opt="$run_opt --smoother-eigenvalues"
+      [ -z "$EXTRA" ] || run_opt="$run_opt $EXTRA"
       [ $s = device ] || name=$name-$s
       names="$names $name"
       echo; echo "--------------- $name   $(date)"
