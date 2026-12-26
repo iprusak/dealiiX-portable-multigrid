@@ -24,6 +24,8 @@
 # difference per rebuild (check); --surface-amg-assembly.
 # DIAGONAL: 1 with the surface tension in the diagonal of the level smoothers, 0 without
 # (--surface-pmg-diagonal=0); it acts from degree 2 on.
+# EIGENVALUES=1: the largest eigenvalue estimate of the smoothers per Newton iteration
+# (--smoother-eigenvalues; finest level first), its range per run after the table.
 # The table: Newton and GMRES iterations, AMG rebuilds and the time per run; then P11, the area and the mean surface tension
 # at the end of each cycle. Last line: "failed: N".
 #
@@ -51,6 +53,7 @@ VARIANTS=${VARIANTS:-"positive"}
 ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
 SURFACE_ASSEMBLY=${SURFACE_ASSEMBLY:-"device"}
 DIAGONAL=${DIAGONAL:-"1"}
+EIGENVALUES=${EIGENVALUES:-}
 CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
@@ -128,6 +131,7 @@ for p in $DEGREES; do
       [ "$d" = 1 ] || { name=$name-nodiag; run_opt="$opt --surface-pmg-diagonal=0"; }
       [ "$f" = 0 ] || { name=$name-a$f; run_opt="$run_opt --amg-adaptive=$f"; }
       [ $v = none ] || run_opt="$run_opt --surface-amg-assembly=$s"
+      [ -z "$EIGENVALUES" ] || run_opt="$run_opt --smoother-eigenvalues"
       [ $s = device ] || name=$name-$s
       names="$names $name"
       echo; echo "--------------- $name   $(date)"
@@ -166,6 +170,17 @@ for name in $names; do
                           points = points sprintf("  %g: %.5g, %.4f, %.4f", steps * 0.125, p11, a / a0, $NF) }
     END { printf "%-30s %6d %9s %7s %8s %6s %s\n", name, steps, total, newton, gmres, built, points }' $name.log
 done
+
+if [ -n "$EIGENVALUES" ]; then
+  echo; echo "smoother lambda_max of the finest level over the Newton iterations: min, mean, max"
+  for name in $names; do
+    [ -f $name.log ] || continue
+    awk -v name=$name '
+      { for (i = 1; i < NF; ++i) if ($i == "lambda_max") { x = $(i + 1); sub(/\)/, "", x); x += 0; ++n; sum += x
+            if (n == 1 || x < lo) lo = x; if (n == 1 || x > hi) hi = x } }
+      END { if (n) printf "%-30s %6d values  %12.6g %12.6g %12.6g\n", name, n, lo, sum / n, hi }' $name.log
+  done
+fi
 
 echo; echo "logs in $TEST_DIR/run   $(date)"
 echo "failed: $failed"
