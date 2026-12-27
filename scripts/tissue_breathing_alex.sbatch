@@ -132,6 +132,8 @@ for p in $DEGREES; do
     case $v in none) opt= ;; positive) opt="--surface-pmg=all --surface-amg=positive" ;;
       # positive part in the AMG only, no surface term in the p-level smoothers
       amg) opt="--surface-amg=positive" ;;
+      # positive part in the p-level smoothers and in the AMG
+      pospart) opt="--surface-pmg=positive --surface-amg=positive" ;;
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
     for f in $ADAPTIVE; do for s in $SURFACE_ASSEMBLY; do for d in $DIAGONAL; do
       name=tissue-p$p-$v
