@@ -130,6 +130,8 @@ PROTOCOL="0 1 0 1e-3 --outer=gmres --surface-tension=wiechert --surfactant-scali
 for p in $DEGREES; do
   for v in $VARIANTS; do
     case $v in none) opt= ;; positive) opt="--surface-pmg=all --surface-amg=positive" ;;
+      # positive part in the AMG only, no surface term in the p-level smoothers
+      amg) opt="--surface-amg=positive" ;;
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
     for f in $ADAPTIVE; do for s in $SURFACE_ASSEMBLY; do for d in $DIAGONAL; do
       name=tissue-p$p-$v
