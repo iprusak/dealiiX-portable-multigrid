@@ -60,6 +60,10 @@ CYCLES=${CYCLES:-2}
 RANKS=${RANKS:-4}
 RUN_TIMEOUT=${RUN_TIMEOUT:-1200}
 AMG_NUMBER=${AMG_NUMBER:-float}
+# p-levels: float with float linearization data, or double with double
+PMG_NUMBER=${PMG_NUMBER:-float}
+LINEARIZATION_FLOAT=ON
+[ "$PMG_NUMBER" = float ] || LINEARIZATION_FLOAT=OFF
 PROGRAM=${PROGRAM:-}
 DRY_RUN=${DRY_RUN:-}
 export OMP_NUM_THREADS=1
@@ -94,8 +98,8 @@ else
   echo "===== build   $(date)"
   cmake -S "$TEST_DIR/src/source/newton_elasticity_tet" -B "$TEST_DIR/build" \
     -DDEAL_II_DIR="$DEAL_II" -DCMAKE_CXX_COMPILER=${CXX_COMPILER:-mpicxx} -DCMAKE_BUILD_TYPE=Release \
-    -DNEWTON_ELASTICITY_PMG_NUMBER=float -DNEWTON_ELASTICITY_AMG_NUMBER=$AMG_NUMBER \
-    -DNEWTON_ELASTICITY_LINEARIZATION_FLOAT=ON > "$TEST_DIR/build.log" 2>&1 &&
+    -DNEWTON_ELASTICITY_PMG_NUMBER=$PMG_NUMBER -DNEWTON_ELASTICITY_AMG_NUMBER=$AMG_NUMBER \
+    -DNEWTON_ELASTICITY_LINEARIZATION_FLOAT=$LINEARIZATION_FLOAT > "$TEST_DIR/build.log" 2>&1 &&
     cmake --build "$TEST_DIR/build" -j ${SLURM_CPUS_PER_TASK:-16} >> "$TEST_DIR/build.log" 2>&1 ||
     { tail -n 40 "$TEST_DIR/build.log"; echo "FAILED: build"; exit 1; }
   echo "built   $(date)"
