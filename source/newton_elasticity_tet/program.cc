@@ -163,6 +163,8 @@ struct Options
   bool           pmg                  = false;
   bool           flexible_cg          = true;
   bool           gmres                = false;
+  // flexible GMRES: residual estimate exact for any preconditioner
+  bool flexible_gmres = false;
   unsigned int   gmres_basis          = 50;
   bool           float_tangent        = false;
   double         coarse_tolerance     = 1e-3;
@@ -534,8 +536,9 @@ run(const Options &options, const Material &material, const std::string &materia
                   "CG + MueLu to " + std::to_string(options.coarse_tolerance) :
                   std::string("MueLu V-cycle"))
             << ", outer "
-            << (options.gmres       ? "GMRES" :
-                options.flexible_cg ? "FCG" :
+            << (options.flexible_gmres ? "FGMRES" :
+                options.gmres          ? "GMRES" :
+                options.flexible_cg    ? "FCG" :
                                       "CG")
             << (mixed ? ", levels in float" : "") << ", AMG in "
             << (std::is_same_v<AMGNumber, float> ? "float" : "double")
@@ -1144,7 +1147,10 @@ run(const Options &options, const Material &material, const std::string &materia
           SolverFlexibleCG<VectorType> fcg(control);
           SolverGMRES<VectorType>      gmres(
             control, typename SolverGMRES<VectorType>::AdditionalData(options.gmres_basis, true));
+          SolverFGMRES<VectorType> fgmres(
+            control, typename SolverFGMRES<VectorType>::AdditionalData(options.gmres_basis));
           SolverBase<VectorType> &solver =
+            options.flexible_gmres       ? static_cast<SolverBase<VectorType> &>(fgmres) :
             options.gmres                ? static_cast<SolverBase<VectorType> &>(gmres) :
             (pmg && options.flexible_cg) ? static_cast<SolverBase<VectorType> &>(fcg) :
                                            cg;
@@ -1255,7 +1261,9 @@ run(const Options &options, const Material &material, const std::string &materia
               };
               const auto solve = [&](const auto &preconditioner)
               {
-                if (options.gmres)
+                if (options.flexible_gmres)
+                  fgmres.solve(timed_tangent, du, residual, preconditioner);
+                else if (options.gmres)
                   gmres.solve(timed_tangent, du, residual, preconditioner);
                 else if (options.flexible_cg)
                   fcg.solve(timed_tangent, du, residual, preconditioner);
@@ -1265,7 +1273,8 @@ run(const Options &options, const Material &material, const std::string &materia
               // --tangent=float: the outer CG in float on the float fine level
               const auto solve_float = [&]()
               {
-                AssertThrow(!options.gmres, ExcMessage("--tangent=float: no --outer=gmres"));
+                AssertThrow(!options.gmres && !options.flexible_gmres,
+                            ExcMessage("--tangent=float: no --outer=gmres or fgmres"));
                 AssertThrow(timed_tangent.surface == nullptr,
                             ExcMessage("--tangent=float: no surface tension tangent"));
                 struct TimedFloatTangent
@@ -1307,7 +1316,9 @@ run(const Options &options, const Material &material, const std::string &materia
           else
             {
               const SolverTimings::Scope timing("CG");
-              if (options.gmres)
+              if (options.flexible_gmres)
+                fgmres.solve(timed_tangent, du, residual, identity);
+              else if (options.gmres)
                 gmres.solve(timed_tangent, du, residual, identity);
               else
                 cg.solve(timed_tangent, du, residual, identity);
@@ -1479,10 +1490,12 @@ main(int argc, char *argv[])
         options.float_tangent = true;
       else if (a == "--tangent=double")
         options.float_tangent = false;
-      else if (a == "--outer=cg" || a == "--outer=fcg" || a == "--outer=gmres")
+      else if (a == "--outer=cg" || a == "--outer=fcg" || a == "--outer=gmres" ||
+               a == "--outer=fgmres")
         {
-          options.flexible_cg = (a == "--outer=fcg");
-          options.gmres       = (a == "--outer=gmres");
+          options.flexible_cg    = (a == "--outer=fcg");
+          options.gmres          = (a == "--outer=gmres");
+          options.flexible_gmres = (a == "--outer=fgmres");
         }
       else if (a.rfind("--gmres-basis=", 0) == 0)
         options.gmres_basis = std::stoi(a.substr(14));
@@ -1651,7 +1664,7 @@ main(int argc, char *argv[])
                 << " [cg_tolerance (default 1e-10)]"
                 << " [--stretch=d or dx,dy,dz] [--mesh=file.msh] [--no-predictor]"
                 << " [--cg-monitor=N] [--material=svk|ogden]"
-                << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg|gmres]"
+                << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg|gmres|fgmres]"
                 << " [--gmres-basis=N] [--tangent=float]"
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
