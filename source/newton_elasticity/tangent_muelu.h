@@ -1251,6 +1251,10 @@ TangentMueLu<dim, Number, Material>::rebuild(const VectorType &u)
 
   amg.initialize(matrix, list);
   t_setup += timer.wall_time();
+  // diagnostic: tells a hang in the setup from one in the solve after it
+  if (SolverTimings::report_memory &&
+      dealii::Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
+    std::cout << "  AMG setup done in " << timer.wall_time() << " s" << std::endl;
 }
 
 
