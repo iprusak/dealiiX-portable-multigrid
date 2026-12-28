@@ -1594,6 +1594,8 @@ main(int argc, char *argv[])
 
   Options             options;
   std::vector<char *> args;
+  // as given, for the summary below
+  const std::vector<std::string> given(argv + 1, argv + argc);
   for (int i = 0; i < argc; ++i)
     {
       const std::string a = argv[i];
@@ -1806,6 +1808,20 @@ main(int argc, char *argv[])
         }
       else
         args.push_back(argv[i]);
+    }
+  // the options in use and what is not: an unknown option or a sixth argument
+  if (Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
+    {
+      std::string used, unused;
+      for (unsigned int i = 1; i < args.size(); ++i)
+        if (i > 5 || std::string(args[i]).rfind("--", 0) == 0)
+          unused += std::string(" ") + args[i];
+      for (const std::string &a : given)
+        if (a.rfind("--", 0) == 0 && unused.find(" " + a) == std::string::npos)
+          used += " " + (a.size() > 80 ? a.substr(0, 77) + "..." : a);
+      std::cout << "options in use:" << (used.empty() ? " none" : used) << std::endl
+                << "options NOT in use (unknown):" << (unused.empty() ? " none" : unused)
+                << std::endl;
     }
   argc = args.size();
   argv = args.data();
