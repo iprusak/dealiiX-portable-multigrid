@@ -24,6 +24,8 @@
 # difference per rebuild (check); --surface-amg-assembly.
 # DIAGONAL: 1 with the surface tension in the diagonal of the level smoothers, 0 without
 # (--surface-pmg-diagonal=0); it acts from degree 2 on.
+# BLOCK: 0 with the inverse diagonal in the level smoothers, 1 with the inverse 3 x 3 node blocks
+# (--smoother-block).
 # EIGENVALUES=1: the largest eigenvalue estimate of the smoothers per Newton iteration
 # (--smoother-eigenvalues; finest level first), its range per run after the table.
 # EXTRA: more options for every run, e.g. --smoother-eig-iterations=40.
@@ -54,6 +56,7 @@ VARIANTS=${VARIANTS:-"positive"}
 ADAPTIVE=${ADAPTIVE:-"0 1.5 2 3"}
 SURFACE_ASSEMBLY=${SURFACE_ASSEMBLY:-"device"}
 DIAGONAL=${DIAGONAL:-"1"}
+BLOCK=${BLOCK:-"0"}
 EIGENVALUES=${EIGENVALUES:-}
 EXTRA=${EXTRA:-}
 CYCLES=${CYCLES:-2}
@@ -135,10 +138,11 @@ for p in $DEGREES; do
       # positive part in the p-level smoothers and in the AMG
       pospart) opt="--surface-pmg=positive --surface-amg=positive" ;;
       full) opt="--surface-pmg=all --surface-amg" ;; *) echo "variant $v?"; exit 1 ;; esac
-    for f in $ADAPTIVE; do for s in $SURFACE_ASSEMBLY; do for d in $DIAGONAL; do
+    for f in $ADAPTIVE; do for s in $SURFACE_ASSEMBLY; do for d in $DIAGONAL; do for b in $BLOCK; do
       name=tissue-p$p-$v
       run_opt=$opt
       [ "$d" = 1 ] || { name=$name-nodiag; run_opt="$opt --surface-pmg-diagonal=0"; }
+      [ "$b" = 0 ] || { name=$name-block; run_opt="$run_opt --smoother-block"; }
       [ "$f" = 0 ] || { name=$name-a$f; run_opt="$run_opt --amg-adaptive=$f"; }
       [ $v = none ] || run_opt="$run_opt --surface-amg-assembly=$s"
       [ -z "$EIGENVALUES" ] || run_opt="$run_opt --smoother-eigenvalues"
@@ -163,7 +167,7 @@ for p in $DEGREES; do
         grep "surface term on the device" $name.log | awk '{ ++n; if ($NF + 0 >= worst) { worst = $NF + 0; line = $0 } }
           END { if (n) print n " rebuilds checked, the largest difference:" line }'
       fi
-    done; done; done
+    done; done; done; done
   done
 done
 

@@ -192,6 +192,9 @@ struct Options
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
   bool           smoother_eigenvalues = false;
+  // experiment: inverse node blocks in place of the inverse diagonal in the
+  // smoothers of the p-levels
+  bool           smoother_block       = false;
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -546,6 +549,7 @@ run(const Options &options, const Material &material, const std::string &materia
       pmg->set_coarse_parameters(options.amg_parameters);
       pmg->set_coarse_assembly(options.amg_assembly);
       pmg->report_smoother_eigenvalues    = options.smoother_eigenvalues;
+      pmg->smoother_block                 = options.smoother_block;
       pmg->smoother_eigenvalue_iterations = options.smoother_eig_iterations;
       pmg->smoothing_range                = options.smoothing_range;
       pcout << "p-multigrid: degrees";
@@ -820,7 +824,17 @@ run(const Options &options, const Material &material, const std::string &materia
                                                s.dst.scale(s.mask);
                                                diagonal += s.dst;
                                              }) :
-                                           std::function<void(PMGVector &)>());
+                                           std::function<void(PMGVector &)>(),
+            (options.surface_pmg_diagonal && options.smoother_block) ?
+              std::function<void(PMGVector &)>(
+                [&s](PMGVector &off_diagonal)
+                {
+                  s.prepare(off_diagonal);
+                  s.dst = 0.;
+                  s.op->add_off_diagonal(s.dst);
+                  off_diagonal += s.dst;
+                }) :
+              std::function<void(PMGVector &)>());
         }
       pcout << "surface tension tangent on " << pmg_surfaces.size() << " of " << n_levels
             << " p-levels (--surface-pmg"
@@ -1434,6 +1448,13 @@ run(const Options &options, const Material &material, const std::string &materia
                   for (unsigned int l = pmg->smoother_max_eigenvalue.size(); l-- > 1;)
                     pcout << " " << std::setprecision(8) << pmg->smoother_max_eigenvalue[l];
                   pcout << ")" << std::setprecision(6);
+                  if (options.smoother_block)
+                    {
+                      pcout << " (node blocks left diagonal";
+                      for (unsigned int l = pmg->smoother_block_fallbacks.size(); l-- > 1;)
+                        pcout << " " << pmg->smoother_block_fallbacks[l];
+                      pcout << ")";
+                    }
                 }
               n_coarse_total += pmg->n_coarse_iterations;
             }
@@ -1740,6 +1761,8 @@ main(int argc, char *argv[])
         options.amg_parameters.push_back(a.substr(12));
       else if (a == "--smoother-eigenvalues")
         options.smoother_eigenvalues = true;
+      else if (a == "--smoother-block")
+        options.smoother_block = true;
       else if (a.rfind("--smoother-eig-iterations=", 0) == 0)
         options.smoother_eig_iterations = std::stoi(a.substr(26));
       else if (a.rfind("--smoothing-range=", 0) == 0)
@@ -1796,27 +1819,26 @@ main(int argc, char *argv[])
   const auto usage = [&]()
   {
     if (Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
-      std::cerr << "usage: " << argv[0]
-                << " [degree in [1, 3] (default 2)] [n_subdivisions (default 4)]"
-                << " [n_load_steps (default 4)] [g (default 3e-3)]"
-                << " [cg_tolerance (default 1e-10)]"
-                << " [--stretch=d or dx,dy,dz] [--mesh=file.msh] [--no-predictor]"
-                << " [--cg-monitor=N] [--material=svk|ogden]"
-                << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg|gmres|fgmres]"
-                << " [--gmres-basis=N] [--tangent=float]"
-                << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
-                << " [--device-memory] [--amg-assembly=cells|host|check]"
-                << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
-                << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
-                << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
-                << " [--macroscopic] [--output] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
-                << " [--time-step-halvings=N] [--cg-max=N]"
-                << " [--surface-tension=none|constant|wiechert] [--surface-tension-value=gamma]"
-                << " [--surface-tension-id=id] [--surface-tension-tangent=consistent|dead]"
-                << " [--surfactant-scaling=s] [--time-step=dt] [--equilibration-time=t]"
-                << " [--hold-steps=N] [--deformation-path=t0:F0;t1:F1;...] [--periodic]"
-                << " [--gradient=H11,H12,...,H33] [--pinned-point=x,y,z]" << std::endl;
+      std::cerr
+        << "usage: " << argv[0] << " [degree in [1, 3] (default 2)] [n_subdivisions (default 4)]"
+        << " [n_load_steps (default 4)] [g (default 3e-3)]" << " [cg_tolerance (default 1e-10)]"
+        << " [--stretch=d or dx,dy,dz] [--mesh=file.msh] [--no-predictor]"
+        << " [--cg-monitor=N] [--material=svk|ogden]"
+        << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg|gmres|fgmres]"
+        << " [--gmres-basis=N] [--tangent=float]"
+        << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
+        << " [--device-memory] [--amg-assembly=cells|host|check]"
+        << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
+        << " [--smoother-block] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+        << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
+        << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
+        << " [--macroscopic] [--output] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
+        << " [--time-step-halvings=N] [--cg-max=N]"
+        << " [--surface-tension=none|constant|wiechert] [--surface-tension-value=gamma]"
+        << " [--surface-tension-id=id] [--surface-tension-tangent=consistent|dead]"
+        << " [--surfactant-scaling=s] [--time-step=dt] [--equilibration-time=t]"
+        << " [--hold-steps=N] [--deformation-path=t0:F0;t1:F1;...] [--periodic]"
+        << " [--gradient=H11,H12,...,H33] [--pinned-point=x,y,z]" << std::endl;
     return 1;
   };
 
