@@ -291,6 +291,14 @@ namespace Portable
     void
     compute_linearized_diagonal(VectorType &diagonal, const VectorType &u) const;
 
+    // with the 3 x 3 block B of the linearized operator between the
+    // components of a node (same scalar shape function), entry (i, c) of
+    // off_diagonal = B[c][(c + 1) % 3]; compute_linearized_diagonal() gives
+    // B[c][c]. 0 where one of the two DoFs is constrained or prescribed. One
+    // thread per element.
+    void
+    compute_linearized_off_diagonal(VectorType &off_diagonal, const VectorType &u) const;
+
     // The element matrices of the operator linearized at the data stored by
     // evaluate_residual_and_linearize(), added on the device as
     // ElasticityOperator::add_linearized_matrix(): matrix.add(row, column,
@@ -1056,6 +1064,130 @@ namespace Portable
       "TetElasticityOperator diagonal, constrained DoFs",
       Kokkos::RangePolicy<DeviceSpace::execution_space>(0, constrained.extent(0)),
       KOKKOS_LAMBDA(const unsigned int i) { diagonal_values[constrained(i)] = 1.; });
+  }
+
+
+
+  template <int fe_degree,
+            typename number,
+            typename Material,
+            unsigned int         n_q_points,
+            Benchmark::TetLayout layout>
+  void
+  TetElasticityOperator<fe_degree, number, Material, n_q_points, layout>::
+    compute_linearized_off_diagonal(VectorType &off_diagonal, const VectorType &u) const
+  {
+    constexpr unsigned int nm    = n_shape_functions;
+    constexpr unsigned int nq    = n_q_points;
+    using PointLinearization     = DiagonalLinearization<dim, number, Material>;
+    constexpr bool from_solution = linearization_from_solution;
+
+    AssertThrow(from_solution || stored_kernel != nullptr,
+                ExcMessage("compute_linearized_off_diagonal() needs "
+                           "evaluate_residual_and_linearize() first"));
+
+    initialize_dof_vector(off_diagonal);
+    const bool u_has_ghosts = u.has_ghost_elements();
+    if (from_solution && !u_has_ghosts)
+      u.update_ghost_values();
+
+    const internal::TetGlobalAccess<number, nm>     access{dof_indices,
+                                                       nullptr,
+                                                       off_diagonal.get_values(),
+                                                       u.get_values()};
+    const Material                                  point_material = material;
+    const StoredData                                stored         = linearization_data;
+    const std::size_t                               n_elements     = n_owned_cells;
+    const Kokkos::View<const number *, DeviceSpace> G(geometry);
+    const Kokkos::View<const number *, DeviceSpace> db(shape_gradients);
+    const Kokkos::View<const number *, DeviceSpace> weights(quadrature_weights);
+
+    Kokkos::parallel_for(
+      "TetElasticityOperator off-diagonal",
+      Kokkos::RangePolicy<DeviceSpace::execution_space>(0, n_owned_cells),
+      KOKKOS_LAMBDA(const std::size_t cell) {
+        number r[3][nm];
+        for (unsigned int c = 0; c < 3; ++c)
+          for (unsigned int i = 0; i < nm; ++i)
+            r[c][i] = 0.;
+
+        // J[d][a] = d xi_d / d x_a
+        const number det = G(10 * cell);
+        number       J[3][3];
+        for (unsigned int d = 0; d < 3; ++d)
+          for (unsigned int a = 0; a < 3; ++a)
+            J[d][a] = G(10 * cell + 1 + 3 * d + a);
+
+        for (unsigned int q = 0; q < nq; ++q)
+          {
+            Tensor<2, dim, number> grad_u;
+            if (from_solution)
+              {
+                // du[d][c] = d u_c / d xi_d
+                number du[3][3] = {};
+                for (unsigned int c = 0; c < 3; ++c)
+                  for (unsigned int i = 0; i < nm; ++i)
+                    {
+                      const number u_i = access.read_state(c, cell, i);
+                      for (unsigned int d = 0; d < 3; ++d)
+                        du[d][c] += db((d * nq + q) * nm + i) * u_i;
+                    }
+                for (unsigned int c = 0; c < 3; ++c)
+                  for (unsigned int a = 0; a < 3; ++a)
+                    grad_u[c][a] = du[0][c] * J[0][a] + du[1][c] * J[1][a] + du[2][c] * J[2][a];
+              }
+
+            const auto prepared = PointLinearization::prepare(
+              point_material, grad_u, stored.get(StoredKernel::point_index(cell, q, n_elements)));
+
+            // C[c][j][l] = JxW (P'(e_c x g_j) g_l)_a, a = (c + 1) % 3
+            const number JxW = det * weights(q);
+            number       C[3][3][3];
+            for (unsigned int c = 0; c < 3; ++c)
+              {
+                const unsigned int a = (c + 1) % 3;
+                for (unsigned int j = 0; j < 3; ++j)
+                  {
+                    Tensor<2, dim, number> direction;
+                    for (unsigned int e = 0; e < 3; ++e)
+                      direction[c][e] = J[j][e];
+                    const Tensor<2, dim, number> dP =
+                      PointLinearization::linearized_stress(point_material, prepared, direction);
+                    for (unsigned int l = 0; l < 3; ++l)
+                      C[c][j][l] =
+                        JxW * (dP[a][0] * J[l][0] + dP[a][1] * J[l][1] + dP[a][2] * J[l][2]);
+                  }
+              }
+
+            for (unsigned int i = 0; i < nm; ++i)
+              {
+                number b[3];
+                for (unsigned int d = 0; d < 3; ++d)
+                  b[d] = db((d * nq + q) * nm + i);
+                for (unsigned int c = 0; c < 3; ++c)
+                  {
+                    number sum = 0.;
+                    for (unsigned int j = 0; j < 3; ++j)
+                      for (unsigned int l = 0; l < 3; ++l)
+                        sum += b[j] * b[l] * C[c][j][l];
+                    r[c][i] += sum;
+                  }
+              }
+          }
+
+        for (unsigned int c = 0; c < 3; ++c)
+          for (unsigned int i = 0; i < nm; ++i)
+            {
+              const unsigned int other = access.dof_indices((3 * cell + (c + 1) % 3) * nm + i);
+              if ((other & (internal::tet_constrained_dof | internal::tet_prescribed_dof)) == 0)
+                access.write(c, cell, i, r[c][i]);
+            }
+      });
+    Kokkos::fence();
+
+    off_diagonal.compress(VectorOperation::add);
+    if (from_solution && !u_has_ghosts)
+      u.zero_out_ghost_values();
   }
 
 

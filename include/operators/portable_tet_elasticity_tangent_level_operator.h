@@ -112,6 +112,16 @@ namespace Portable
     void
     compute_diagonal() override;
 
+    // the entries of the node blocks next to the diagonal, see
+    // TetElasticityOperator::compute_linearized_off_diagonal()
+    void
+    compute_off_diagonal(VectorType &off_diagonal) const
+    {
+      Assert(linearization_point != nullptr,
+             ExcMessage("compute_off_diagonal() needs linearize() first"));
+      op.compute_linearized_off_diagonal(off_diagonal, *linearization_point);
+    }
+
     std::shared_ptr<DiagonalMatrix<VectorType>>
     get_matrix_diagonal_inverse() const override
     {
