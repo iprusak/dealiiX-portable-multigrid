@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "multigrid/portable_polynomial_transfer.h"
+#include "node_block_inverse.h"
 #include "operators/portable_elasticity_tangent_level_operator.h"
 #include "solver_timings.h"
 #include "tangent_muelu.h"
@@ -60,6 +61,20 @@ struct AddToInverseDiagonal
       inverse[i] = Number(1.) / diagonal;
   }
 };
+
+
+
+// whether a level operator has compute_off_diagonal(vector)
+template <typename Operator, typename VectorType, typename = void>
+struct HasOffDiagonal : std::false_type
+{};
+
+template <typename Operator, typename VectorType>
+struct HasOffDiagonal<Operator,
+                      VectorType,
+                      std::void_t<decltype(std::declval<Operator &>().compute_off_diagonal(
+                        std::declval<VectorType &>()))>> : std::true_type
+{};
 
 
 
@@ -123,6 +138,8 @@ public:
   using VectorType      = LinearAlgebra::distributed::Vector<Number, MemorySpace::Default>;
   using LevelMatrixType = Portable::LaplaceOperatorBase<dim, VectorType>;
   using SmootherType    = PreconditionChebyshev<LevelMatrixType, VectorType>;
+  using BlockSmootherType =
+    PreconditionChebyshev<LevelMatrixType, VectorType, NodeBlockInverse<Number>>;
 
   // the constraints and the prescribed DoFs of a level, those on the locally
   // owned cells
@@ -145,12 +162,15 @@ public:
   // coarsest), in its smoother, level residual and coarse CG (not the AMG),
   // e.g. the surface tension tangent; before update(). update() calls
   // linearize(u of the level) before the smoothers see it; add_diagonal
-  // (may be empty) adds the diagonal of S to that of the level
+  // (may be empty) adds the diagonal of S to that of the level,
+  // add_off_diagonal (may be empty) the entries [c][(c + 1) % dim] of the
+  // node blocks of S for smoother_block
   void
   set_level_addition(const unsigned int                                    l,
                      std::function<void(VectorType &, const VectorType &)> vmult_add,
                      std::function<void(const VectorType &)>               linearize,
-                     std::function<void(VectorType &)>                     add_diagonal = {});
+                     std::function<void(VectorType &)>                     add_diagonal     = {},
+                     std::function<void(VectorType &)>                     add_off_diagonal = {});
 
   // the surface tension tangent in the matrix of the AMG: gamma and dgamma/dS per face and H from
   // linearization, see TangentMueLu::SurfaceTerm
@@ -282,6 +302,14 @@ public:
   // smoother on that level)
   bool                report_smoother_eigenvalues = false;
   std::vector<double> smoother_max_eigenvalue;
+
+  // experiment: the Chebyshev smoothers scale with the inverse of the
+  // dim x dim blocks between the components of a node in place of the
+  // inverse diagonal; needs level operators with compute_off_diagonal().
+  // Per level, the nodes of the last update() whose block is not positive
+  // definite and keeps its diagonal only.
+  bool                                 smoother_block = false;
+  std::vector<types::global_dof_index> smoother_block_fallbacks;
 
   void
   vmult(VectorType &dst, const VectorType &src) const;
@@ -430,6 +458,10 @@ private:
     LevelMatrixType                           *matrix = nullptr;
     std::function<void(const VectorType &)>    linearize;
     std::function<void(const VectorType &)>    linearize_addition; // may be empty
+    // smoother_block: the node blocks next to the diagonal, of the level
+    // operator and of its addition; may be empty
+    std::function<void(VectorType &)> off_diagonal;
+    std::function<void(VectorType &)> add_off_diagonal;
     // empty without a macroscopic gradient in the material
     std::function<void(const Tensor<2, dim> &)> set_macroscopic_gradient;
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
@@ -459,6 +491,16 @@ private:
   const CoarseSolver coarse_solver;
 
   std::vector<SmootherType> smoothers;
+
+  // smoother_block: per level, null where the inverse diagonal is used
+  std::vector<BlockSmootherType>                         block_smoothers;
+  std::vector<std::shared_ptr<NodeBlockInverse<Number>>> node_blocks;
+  // 1, or 0 on the constrained and prescribed DoFs
+  std::vector<VectorType> free_dofs;
+  VectorType              off_diagonal;
+
+  void
+  setup_node_blocks(const unsigned int l);
 
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
   std::unique_ptr<TangentMueLu<dim, Number, AMGMaterial>> coarse_amg;
@@ -498,6 +540,11 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   fine_level.constraints->copy_from(fine_constraints);
   fine_level.prescribed = fine_prescribed;
   fine_level.matrix     = &fine;
+  if constexpr (HasOffDiagonal<FineOperator, VectorType>::value)
+    {
+      auto *fine_ptr          = &fine;
+      fine_level.off_diagonal = [fine_ptr](VectorType &v) { fine_ptr->compute_off_diagonal(v); };
+    }
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
   if constexpr (Levels::cell_assembly)
     {
@@ -532,6 +579,9 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
                                    *levels[l].transfer_constraints);
 
   smoothers.resize(n);
+  block_smoothers.resize(n);
+  node_blocks.resize(n);
+  free_dofs.resize(n);
   solution.resize(n);
   defect.resize(n);
   t.resize(n);
@@ -718,6 +768,8 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::add_coarser_levels(
                                                  level.prescribed);
       CoarseOperator *op_ptr = op.get();
       level.linearize        = [op_ptr](const VectorType &u) { op_ptr->linearize(u); };
+      if constexpr (HasOffDiagonal<CoarseOperator, VectorType>::value)
+        level.off_diagonal = [op_ptr](VectorType &v) { op_ptr->compute_off_diagonal(v); };
       if constexpr (Portable::HasMacroscopicGradient<Material>::value)
         level.set_macroscopic_gradient = [op_ptr](const Tensor<2, dim> &H)
         { op_ptr->set_macroscopic_gradient(H); };
@@ -759,13 +811,76 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::set_level_addition(
   const unsigned int                                    l,
   std::function<void(VectorType &, const VectorType &)> vmult_add,
   std::function<void(const VectorType &)>               linearize,
-  std::function<void(VectorType &)>                     add_diagonal)
+  std::function<void(VectorType &)>                     add_diagonal,
+  std::function<void(VectorType &)>                     add_off_diagonal)
 {
   added.push_back(std::make_unique<AddedOperator>(*levels[l].matrix,
                                                   std::move(vmult_add),
                                                   std::move(add_diagonal)));
   levels[l].matrix             = added.back().get();
   levels[l].linearize_addition = std::move(linearize);
+  levels[l].add_off_diagonal   = std::move(add_off_diagonal);
+}
+
+
+
+template <int dim, typename Number, typename Material, typename Levels, typename AMGMaterial>
+void
+TangentPMG<dim, Number, Material, Levels, AMGMaterial>::setup_node_blocks(const unsigned int l)
+{
+  AssertThrow(dim == 3 && levels[l].off_diagonal,
+              ExcMessage("smoother_block needs level operators with compute_off_diagonal()."));
+  const VectorType &inverse_diagonal =
+    levels[l].matrix->get_matrix_diagonal_inverse()->get_vector();
+
+  if (!node_blocks[l])
+    {
+      node_blocks[l] = std::make_shared<NodeBlockInverse<Number>>();
+
+      // the local indices of the DoFs of the locally owned nodes
+      const DoFHandler<dim>               &dof_handler = levels[l].matrix->get_dof_handler();
+      const FiniteElement<dim>            &fe          = dof_handler.get_fe();
+      const IndexSet                       owned       = inverse_diagonal.locally_owned_elements();
+      std::vector<types::global_dof_index> indices(fe.n_dofs_per_cell());
+      std::vector<unsigned int>            node_dofs;
+      std::vector<bool>                    visited(owned.n_elements(), false);
+      for (const auto &cell : dof_handler.active_cell_iterators())
+        if (cell->is_locally_owned())
+          {
+            cell->get_dof_indices(indices);
+            for (unsigned int i = 0; i < indices.size(); ++i)
+              {
+                const auto [component, base] = fe.system_to_component_index(i);
+                if (component != 0 || !owned.is_element(indices[i]) ||
+                    visited[owned.index_within_set(indices[i])])
+                  continue;
+                visited[owned.index_within_set(indices[i])] = true;
+                for (unsigned int c = 0; c < dim; ++c)
+                  {
+                    const types::global_dof_index index =
+                      indices[fe.component_to_system_index(c, base)];
+                    AssertThrow(owned.is_element(index),
+                                ExcMessage("The DoFs of a node are on different ranks."));
+                    node_dofs.push_back(owned.index_within_set(index));
+                  }
+              }
+          }
+      node_blocks[l]->set_nodes(node_dofs);
+
+      free_dofs[l].reinit(inverse_diagonal, true);
+      LinearAlgebra::ReadWriteVector<Number> rw(owned);
+      for (const auto i : owned)
+        rw(i) = levels[l].transfer_constraints->is_constrained(i) ? 0. : 1.;
+      free_dofs[l].import_elements(rw, VectorOperation::insert);
+    }
+
+  levels[l].off_diagonal(off_diagonal);
+  if (levels[l].add_off_diagonal)
+    levels[l].add_off_diagonal(off_diagonal);
+
+  smoother_block_fallbacks.resize(levels.size(), 0);
+  smoother_block_fallbacks[l] =
+    node_blocks[l]->reinit(inverse_diagonal, off_diagonal, free_dofs[l]);
 }
 
 
@@ -801,21 +916,31 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::update(const VectorType 
       }
       if (l == 0)
         continue;
-      const SolverTimings::Scope            timing("update: smoother initialize");
-      typename SmootherType::AdditionalData data;
-      data.smoothing_range     = smoothing_range;
-      data.degree              = smoothing_degree;
-      data.eig_cg_n_iterations = smoother_eigenvalue_iterations;
-      data.preconditioner      = levels[l].matrix->get_matrix_diagonal_inverse();
-      // no constraints: the level operators are the identity with diagonal 1
-      // on constrained and prescribed DoFs, and copying them costs O(n)
-      smoothers[l].initialize(*levels[l].matrix, data);
-      if (report_smoother_eigenvalues)
+      const SolverTimings::Scope timing("update: smoother initialize");
+      const auto                 initialize = [&](auto &smoother, const auto &preconditioner)
+      {
+        typename std::remove_reference_t<decltype(smoother)>::AdditionalData data;
+        data.smoothing_range     = smoothing_range;
+        data.degree              = smoothing_degree;
+        data.eig_cg_n_iterations = smoother_eigenvalue_iterations;
+        data.preconditioner      = preconditioner;
+        // no constraints: the level operators are the identity with diagonal 1
+        // on constrained and prescribed DoFs, and copying them costs O(n)
+        smoother.initialize(*levels[l].matrix, data);
+        if (report_smoother_eigenvalues)
+          {
+            smoother_max_eigenvalue.resize(n, 0.);
+            smoother_max_eigenvalue[l] =
+              smoother.estimate_eigenvalues(defect[l]).max_eigenvalue_estimate;
+          }
+      };
+      if (smoother_block)
         {
-          smoother_max_eigenvalue.resize(n, 0.);
-          smoother_max_eigenvalue[l] =
-            smoothers[l].estimate_eigenvalues(defect[l]).max_eigenvalue_estimate;
+          setup_node_blocks(l);
+          initialize(block_smoothers[l], node_blocks[l]);
         }
+      else
+        initialize(smoothers[l], levels[l].matrix->get_matrix_diagonal_inverse());
     }
 }
 
@@ -869,7 +994,10 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::v_cycle(const unsigned i
 
   {
     const SolverTimings::Scope timing("CG: preconditioner: smoother");
-    smoothers[level].vmult(solution[level], defect[level]);
+    if (node_blocks[level])
+      block_smoothers[level].vmult(solution[level], defect[level]);
+    else
+      smoothers[level].vmult(solution[level], defect[level]);
   }
   {
     const SolverTimings::Scope timing("CG: preconditioner: level residual");
@@ -890,7 +1018,10 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::v_cycle(const unsigned i
   }
   {
     const SolverTimings::Scope timing("CG: preconditioner: smoother");
-    smoothers[level].step(solution[level], defect[level]);
+    if (node_blocks[level])
+      block_smoothers[level].step(solution[level], defect[level]);
+    else
+      smoothers[level].step(solution[level], defect[level]);
   }
 }
 

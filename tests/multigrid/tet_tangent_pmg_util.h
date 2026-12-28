@@ -93,7 +93,8 @@ test(const std::string &name,
      const Material    &material,
      const unsigned int max_iterations,
      const CoarseSolver coarse_solver  = CoarseSolver::cg,
-     const unsigned int n_subdivisions = 4)
+     const unsigned int n_subdivisions = 4,
+     const bool         smoother_block = false)
 {
   const MPI_Comm comm = MPI_COMM_WORLD;
 
@@ -174,7 +175,13 @@ test(const std::string &name,
   b_device.import_elements(host, VectorOperation::insert);
 
   fine_level.linearize(residual_device, u_device);
+  pmg.smoother_block = smoother_block;
   pmg.update(u_device);
+  if (smoother_block)
+    for (unsigned int l = 1; l < pmg.n_levels(); ++l)
+      if (pmg.smoother_block_fallbacks[l] != 0)
+        deallog << "level " << l << ": " << pmg.smoother_block_fallbacks[l]
+                << " node blocks not positive definite" << std::endl;
 
   deallog << name << ", degrees";
   for (unsigned int l = pmg.n_levels(); l-- > 0;)
