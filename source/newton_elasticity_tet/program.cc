@@ -192,6 +192,7 @@ struct Options
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
   bool           amg_fine             = false;
+  unsigned int   coarse_diagnostic    = 0;
   bool           smoother_eigenvalues = false;
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
@@ -547,6 +548,7 @@ run(const Options &options, const Material &material, const std::string &materia
       pmg->set_coarse_eigenvalue_iterations(options.amg_eig_iterations);
       pmg->set_coarse_parameters(options.amg_parameters);
       pmg->set_coarse_assembly(options.amg_assembly);
+      pmg->coarse_diagnostic              = options.coarse_diagnostic;
       pmg->report_smoother_eigenvalues    = options.smoother_eigenvalues;
       pmg->smoother_eigenvalue_iterations = options.smoother_eig_iterations;
       pmg->smoothing_range                = options.smoothing_range;
@@ -1308,6 +1310,31 @@ run(const Options &options, const Material &material, const std::string &materia
                 else
                   pmg->update(u, rebuild_amg);
               }
+              if (options.coarse_diagnostic > 0 && surface)
+                {
+                  // gamma and dgamma/dS of the faces at this linearization
+                  const auto values =
+                    Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                                                        surface->linearization_tension_values());
+                  double       low[2] = {1e300, 1e300}, high[2] = {-1e300, -1e300};
+                  unsigned int n_negative = 0;
+                  for (unsigned int f = 0; f < values.extent(0); ++f)
+                    {
+                      for (unsigned int k = 0; k < 2; ++k)
+                        {
+                          low[k]  = std::min(low[k], double(values(f, k)));
+                          high[k] = std::max(high[k], double(values(f, k)));
+                        }
+                      if (values(f, 1) < 0.)
+                        ++n_negative;
+                    }
+                  const MPI_Comm comm = u.get_mpi_communicator();
+                  pcout << "  surface linearization: gamma " << Utilities::MPI::min(low[0], comm)
+                        << " ... " << Utilities::MPI::max(high[0], comm) << ", dgamma/dS "
+                        << Utilities::MPI::min(low[1], comm) << " ... "
+                        << Utilities::MPI::max(high[1], comm) << ", negative on "
+                        << Utilities::MPI::sum(n_negative, comm) << " faces" << std::endl;
+                }
               if (options.coarse_matrix_check && rebuild_amg)
                 pcout << "  AMG matrix against the level 0 operator: relative difference "
                       << pmg->coarse_matrix_difference() << std::endl;
@@ -1739,6 +1766,10 @@ main(int argc, char *argv[])
       // experiment: no p-levels, the AMG on the fine degree (with --coarse=amg)
       else if (a == "--amg-fine")
         options.amg_fine = true;
+      // experiment: eigenvalue estimates of the coarse CG (at most N iterations each) and
+      // the range of gamma and dgamma/dS at each linearization
+      else if (a.rfind("--coarse-diagnostic=", 0) == 0)
+        options.coarse_diagnostic = std::stoi(a.substr(20));
       else if (a.rfind("--amg-eig-iterations=", 0) == 0)
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
@@ -1811,7 +1842,8 @@ main(int argc, char *argv[])
                 << " [--gmres-basis=N] [--tangent=float]"
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
-                << " [--amg-deterministic] [--amg-fine] [--amg-eig-iterations=N] [--amg-param=name=value]"
+                << " [--amg-deterministic] [--amg-fine] [--coarse-diagnostic=N]"
+                << " [--amg-eig-iterations=N] [--amg-param=name=value]"
                 << " [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"

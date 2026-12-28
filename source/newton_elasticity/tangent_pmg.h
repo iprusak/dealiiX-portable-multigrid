@@ -22,7 +22,9 @@
 #include <deal.II/lac/solver_cg.h>
 #include <deal.II/lac/solver_control.h>
 
+#include <algorithm>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -281,6 +283,11 @@ public:
   // estimate the eigenvalues of the smoothers in update() instead of in
   // their first application, and keep the largest one per level (0: no
   // smoother on that level)
+  // experiment: the coarse CG prints the extreme eigenvalue estimates of its
+  // preconditioned operator every 25 iterations and stops after this many
+  // iterations (0: off)
+  unsigned int coarse_diagnostic = 0;
+
   bool                report_smoother_eigenvalues = false;
   std::vector<double> smoother_max_eigenvalue;
 
@@ -855,18 +862,38 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::v_cycle(const unsigned i
         }
 #endif
       const SolverTimings::Scope timing("CG: preconditioner: coarse CG");
-      SolverControl              control(100000, coarse_tolerance * defect[0].l2_norm());
+      SolverControl              control(coarse_diagnostic > 0 ? coarse_diagnostic : 100000,
+                                         coarse_tolerance * defect[0].l2_norm());
       SolverCG<VectorType>       cg(control);
+      if (coarse_diagnostic > 0 &&
+          Utilities::MPI::this_mpi_process(defect[0].get_mpi_communicator()) == 0)
+        cg.connect_eigenvalues_slot(
+          [](const std::vector<double> &eigenvalues)
+          {
+            if (eigenvalues.size() > 0 && eigenvalues.size() % 25 == 0)
+              std::cout << "        coarse CG " << eigenvalues.size() << ": eigenvalue estimates "
+                        << *std::min_element(eigenvalues.begin(), eigenvalues.end()) << " ... "
+                        << *std::max_element(eigenvalues.begin(), eigenvalues.end()) << std::endl;
+          },
+          true);
       solution[0] = 0.;
+      try
+        {
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
-      if (coarse_solver == CoarseSolver::amg_cg)
-        cg.solve(*levels[0].matrix, solution[0], defect[0], *coarse_amg);
-      else
+          if (coarse_solver == CoarseSolver::amg_cg)
+            cg.solve(*levels[0].matrix, solution[0], defect[0], *coarse_amg);
+          else
 #endif
-        cg.solve(*levels[0].matrix,
-                 solution[0],
-                 defect[0],
-                 *levels[0].matrix->get_matrix_diagonal_inverse());
+            cg.solve(*levels[0].matrix,
+                     solution[0],
+                     defect[0],
+                     *levels[0].matrix->get_matrix_diagonal_inverse());
+        }
+      catch (const SolverControl::NoConvergence &)
+        {
+          if (coarse_diagnostic == 0)
+            throw;
+        }
       n_coarse_iterations += control.last_step();
       return;
     }
