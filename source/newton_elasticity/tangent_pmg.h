@@ -139,7 +139,8 @@ public:
              const LevelSetup                &level_setup,
              const unsigned int               smoothing_degree,
              const double                     coarse_tolerance,
-             const CoarseSolver               coarse_solver = CoarseSolver::cg);
+             const CoarseSolver               coarse_solver = CoarseSolver::cg,
+             const bool                       coarser_levels = true);
 
   // experiment: dst += S src added to the operator of level l (0 the
   // coarsest), in its smoother, level residual and coarse CG (not the AMG),
@@ -480,7 +481,8 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   const LevelSetup                &level_setup,
   const unsigned int               smoothing_degree,
   const double                     coarse_tolerance,
-  const CoarseSolver               coarse_solver)
+  const CoarseSolver               coarse_solver,
+  const bool                       coarser_levels)
   : material(material)
   , amg_material(amg_material)
   , level_setup(level_setup)
@@ -489,7 +491,9 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   , coarse_solver(coarse_solver)
 {
   constexpr int fe_degree = decltype(Levels::degree_of(fine))::value;
-  add_coarser_levels<fe_degree>(fine.get_dof_handler().get_triangulation());
+  // without: the coarse solver (AMG) on the fine level
+  if (coarser_levels)
+    add_coarser_levels<fe_degree>(fine.get_dof_handler().get_triangulation());
 
   auto  timing = std::make_unique<SolverTimings::Scope>("setup: p-multigrid: transfers");
   Level fine_level;
@@ -548,7 +552,7 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   if (coarse_solver != CoarseSolver::cg)
     {
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
-      AssertThrow(levels[0].degree == 1,
+      AssertThrow(levels[0].degree == 1 || n == 1,
                   ExcMessage("The AMG coarse solver needs a level of degree 1."));
       coarse_amg =
         std::make_unique<TangentMueLu<dim, Number, AMGMaterial>>(*levels[0].matrix,

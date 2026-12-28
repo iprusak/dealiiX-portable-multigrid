@@ -191,6 +191,7 @@ struct Options
   bool           amg_timers           = false;
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
+  bool           amg_fine             = false;
   bool           smoother_eigenvalues = false;
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
@@ -539,7 +540,8 @@ run(const Options &options, const Material &material, const std::string &materia
                                   pmg_level_setup,
                                   options.smoothing_degree,
                                   options.coarse_tolerance,
-                                  options.coarse_solver);
+                                  options.coarse_solver,
+                                  !options.amg_fine);
       pmg->set_coarse_timers(options.amg_timers);
       pmg->set_coarse_deterministic(options.amg_deterministic);
       pmg->set_coarse_eigenvalue_iterations(options.amg_eig_iterations);
@@ -1734,6 +1736,9 @@ main(int argc, char *argv[])
         options.device_memory = true;
       else if (a == "--amg-deterministic")
         options.amg_deterministic = true;
+      // experiment: no p-levels, the AMG on the fine degree (with --coarse=amg)
+      else if (a == "--amg-fine")
+        options.amg_fine = true;
       else if (a.rfind("--amg-eig-iterations=", 0) == 0)
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
@@ -1806,7 +1811,7 @@ main(int argc, char *argv[])
                 << " [--gmres-basis=N] [--tangent=float]"
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
-                << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
+                << " [--amg-deterministic] [--amg-fine] [--amg-eig-iterations=N] [--amg-param=name=value]"
                 << " [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
