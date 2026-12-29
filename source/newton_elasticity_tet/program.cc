@@ -200,6 +200,7 @@ struct Options
   double         fine_j_cells[2]      = {0., 0.}; // lo < hi: list the cells with fine J outside
   unsigned int   residual_cells       = 0;        // > 0: print the cells with the largest residual
   bool           tangent_check        = false;    // K du against differences of R along du
+  bool           cycle_breaker        = false;    // half a Newton step where |R| alternates
   unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
   unsigned int   restart_read         = 0;        // > 0: start after this step from its files
   std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
@@ -1148,7 +1149,7 @@ run(const Options &options, const Material &material, const std::string &materia
     sums.resize(n);
 
     // sum, center, J min max, DoF: component, point, |R_i|, faces, 4 x (id, a min, a max)
-    constexpr unsigned int             n_numbers = 12 + 3 * 4;
+    constexpr unsigned int             n_numbers = 12 + 6 * 4;
     using Row                                    = std::array<double, n_numbers>;
     std::vector<Row>                   rows;
     const QGaussSimplex<dim>           quadrature(2);
@@ -1172,6 +1173,32 @@ run(const Options &options, const Material &material, const std::string &materia
         }
       return F;
     };
+    // the faces of the surface tension operator in its order; their history
+    // and areas of the last residual
+    const bool film = surface && wiechert && time >= options.equilibration_time;
+    std::map<std::pair<unsigned int, unsigned int>, unsigned int> surface_faces;
+    std::vector<Portable::SurfactantState<Number>>                host_states;
+    std::vector<Number>                                           host_areas;
+    if (film)
+      {
+        unsigned int n_surface_faces = 0;
+        for (const auto &cell : dof_handler.active_cell_iterators())
+          if (cell->is_locally_owned())
+            for (const unsigned int f : cell->face_indices())
+              if (cell->face(f)->at_boundary() &&
+                  cell->face(f)->boundary_id() == first_id + options.surface_tension_id)
+                surface_faces[{cell->active_cell_index(), f}] = n_surface_faces++;
+        AssertDimension(n_surface_faces, surface->n_faces());
+        const auto states = Kokkos::create_mirror_view(surfactant_states);
+        Kokkos::deep_copy(states, surfactant_states);
+        const auto areas = Kokkos::create_mirror_view(surface->areas());
+        Kokkos::deep_copy(areas, surface->areas());
+        for (unsigned int i = 0; i < n_surface_faces; ++i)
+          {
+            host_states.push_back(states(i));
+            host_areas.push_back(areas(i));
+          }
+      }
     for (const auto &[sum, cell] : sums)
       {
         Row row;
@@ -1218,6 +1245,19 @@ run(const Options &options, const Material &material, const std::string &materia
               row[12 + 3 * n_faces] = cell->face(f)->boundary_id();
               row[13 + 3 * n_faces] = a_min;
               row[14 + 3 * n_faces] = a_max;
+              // Gamma_n, Gamma_{n+1} and the branch of advance(): 1 A, 2 B, 3 C, 4 D
+              const auto face = surface_faces.find({cell->active_cell_index(), f});
+              if (film && face != surface_faces.end())
+                {
+                  const auto  &old  = host_states[face->second];
+                  const Number area = host_areas[face->second];
+                  const Number next = surfactant.advance(old, area, Number(time_step)).concentration;
+                  row[24 + 3 * n_faces] = old.concentration;
+                  row[25 + 3 * n_faces] = next;
+                  row[26 + 3 * n_faces] =
+                    old.concentration < 1. ? (next < 1. ? 1 : 2) :
+                                             ((area <= old.area || old.concentration * old.area >= area) ? 3 : 4);
+                }
               ++n_faces;
             }
         row[11] = n_faces;
@@ -1235,7 +1275,13 @@ run(const Options &options, const Material &material, const std::string &materia
               << std::sqrt(c[0]) / norm << "  J " << c[4] << ' ' << c[5] << "  dof " << c[6]
               << " at " << c[7] << ' ' << c[8] << ' ' << c[9] << ' ' << c[10] / norm << "  faces";
         for (unsigned int f = 0; f < static_cast<unsigned int>(c[11]); ++f)
-          pcout << ' ' << c[12 + 3 * f] << ": " << c[13 + 3 * f] << ' ' << c[14 + 3 * f];
+          {
+            pcout << ' ' << c[12 + 3 * f] << ": " << c[13 + 3 * f] << ' ' << c[14 + 3 * f];
+            if (c[26 + 3 * f] > 0.)
+              pcout << " Gamma " << std::setprecision(9) << c[24 + 3 * f] << " -> " << c[25 + 3 * f]
+                    << " branch " << "ABCD"[static_cast<unsigned int>(c[26 + 3 * f]) - 1]
+                    << std::setprecision(6);
+          }
         pcout << std::endl;
       }
   };
@@ -2058,8 +2104,17 @@ run(const Options &options, const Material &material, const std::string &materia
 
           // u + s du with s = 1, 1/2, ... until J > 0 everywhere and, with
           // damping (as ExaDG's Newton solver), |R(s)| < (1 - s / 4) |R|
-          u += du;
-          double step_length  = 1.;
+          // experiment (--cycle-breaker): |R| of period 2 (a kink of the
+          // residual between two linearizations): half a step
+          const auto repeats = [&](const unsigned int i)
+          {
+            return std::abs(residual_norms[i] - residual_norms[i - 2]) < 0.02 * residual_norms[i];
+          };
+          const bool cycle = options.cycle_breaker && it >= 3 && repeats(it) && repeats(it - 1);
+          if (cycle)
+            pcout << "        |R| alternates: step length 0.5" << std::endl;
+          double step_length = cycle ? 0.5 : 1.;
+          u.add(step_length, du);
           residual_norm       = compute_residual(load);
           const auto rejected = [&]()
           {
@@ -2373,6 +2428,8 @@ main(int argc, char *argv[])
         options.amg_parameters.push_back(a.substr(12));
       else if (a == "--tangent-check")
         options.tangent_check = true;
+      else if (a == "--cycle-breaker")
+        options.cycle_breaker = true;
       else if (a.rfind("--restart-write=", 0) == 0)
         options.restart_write = std::stoi(a.substr(16));
       else if (a.rfind("--restart-read=", 0) == 0)
@@ -2475,7 +2532,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
