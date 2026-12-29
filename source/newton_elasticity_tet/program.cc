@@ -199,6 +199,10 @@ struct Options
   double         coarse_state_cells   = 0.;    // > 0: list the cells with |J1 - mean J| above it
   double         fine_j_cells[2]      = {0., 0.}; // lo < hi: list the cells with fine J outside
   unsigned int   residual_cells       = 0;        // > 0: print the cells with the largest residual
+  bool           tangent_check        = false;    // K du against differences of R along du
+  unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
+  unsigned int   restart_read         = 0;        // > 0: start after this step from its files
+  std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -1373,13 +1377,208 @@ run(const Options &options, const Material &material, const std::string &materia
   setup_timing.reset();
   SolverTimings::memory("end of the setup");
   time_setup = total_timer.wall_time();
+  // diagnostic (--restart-write=N, --restart-read=N): the state after step N
+  // in restart.<rank>.bin, for a run with the same mesh, ranks and options
+  const std::string restart_file =
+    "restart." + std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".bin";
+  const auto restart_scalars = [&](double load_applied, double load_last_increment)
+  {
+    std::vector<double> d;
+    for (unsigned int i = 0; i < dim; ++i)
+      for (unsigned int j = 0; j < dim; ++j)
+        {
+          d.push_back(path_applied[i][j]);
+          d.push_back(path_last_increment[i][j]);
+        }
+    d.insert(d.end(), {load_applied, load_last_increment, last_reference_norm});
+    return d;
+  };
+  const auto write_restart =
+    [&](const unsigned int step, const double load_applied, const double load_last_increment)
+  {
+    std::ofstream out(restart_file, std::ios::binary);
+    const auto    put = [&](const auto *data, const std::size_t n)
+    {
+      out.write(reinterpret_cast<const char *>(data), n * sizeof(*data));
+    };
+    const std::uint64_t header[3] = {step,
+                                     locally_owned_dofs.n_elements(),
+                                     surface ? surface->n_faces() : 0};
+    put(header, 3);
+    const auto scalars = restart_scalars(load_applied, load_last_increment);
+    put(scalars.data(), scalars.size());
+    for (const VectorType *v : {&u, &du_step})
+      {
+        LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+        rw.import_elements(*v, VectorOperation::insert);
+        std::vector<Number> values;
+        for (const auto i : locally_owned_dofs)
+          values.push_back(rw(i));
+        put(values.data(), values.size());
+      }
+    if (header[2] > 0)
+      {
+        const auto host = Kokkos::create_mirror_view(surfactant_states);
+        Kokkos::deep_copy(host, surfactant_states);
+        put(host.data(), host.extent(0));
+      }
+    AssertThrow(out.good(), ExcMessage("cannot write " + restart_file));
+  };
+  double restart_load_applied = 0., restart_load_last_increment = 0.;
+  if (options.restart_read > 0)
+    {
+      std::ifstream in(restart_file, std::ios::binary);
+      AssertThrow(in.good(), ExcMessage("cannot read " + restart_file));
+      const auto get = [&](auto *data, const std::size_t n)
+      {
+        in.read(reinterpret_cast<char *>(data), n * sizeof(*data));
+      };
+      std::uint64_t header[3];
+      get(header, 3);
+      AssertThrow(header[0] == options.restart_read &&
+                    header[1] == locally_owned_dofs.n_elements() &&
+                    header[2] == (surface ? surface->n_faces() : 0),
+                  ExcMessage(restart_file + " is of another step, partition or surface"));
+      auto scalars = restart_scalars(0., 0.);
+      get(scalars.data(), scalars.size());
+      unsigned int k = 0;
+      for (unsigned int i = 0; i < dim; ++i)
+        for (unsigned int j = 0; j < dim; ++j)
+          {
+            path_applied[i][j]        = scalars[k++];
+            path_last_increment[i][j] = scalars[k++];
+          }
+      restart_load_applied        = scalars[k++];
+      restart_load_last_increment = scalars[k++];
+      last_reference_norm         = scalars[k++];
+      for (VectorType *v : {&u, &du_step})
+        {
+          std::vector<Number> values(locally_owned_dofs.n_elements());
+          get(values.data(), values.size());
+          LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+          std::size_t                            n = 0;
+          for (const auto i : locally_owned_dofs)
+            rw(i) = values[n++];
+          v->import_elements(rw, VectorOperation::insert);
+        }
+      if (header[2] > 0)
+        {
+          const auto host = Kokkos::create_mirror_view(surfactant_states);
+          get(host.data(), host.extent(0));
+          Kokkos::deep_copy(surfactant_states, host);
+        }
+      AssertThrow(in.good(), ExcMessage(restart_file + " is too short"));
+      pcout << "restart: the state after load step " << options.restart_read << ", |u| "
+            << std::setprecision(12) << u.l2_norm() << std::setprecision(6) << std::endl;
+    }
+
+  // diagnostic (--patch=x,y,z,r): the cells with centers within r in
+  // patch<k>.<n>.<rank>.vtk with u, R and the free DoFs at the nodes, J per cell
+  unsigned int n_patch_outputs = 0;
+  const auto   write_patches   = [&](const std::string &what)
+  {
+    if (options.patches.empty())
+      return;
+    const auto to_host = [&](const VectorType &v)
+    {
+      LinearAlgebra::distributed::Vector<Number, MemorySpace::Host> host(
+        locally_owned_dofs, DoFTools::extract_locally_relevant_dofs(dof_handler), comm);
+      LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+      rw.import_elements(v, VectorOperation::insert);
+      host.import_elements(rw, VectorOperation::insert);
+      host.update_ghost_values();
+      return host;
+    };
+    const auto                host_u = to_host(u), host_r = to_host(residual),
+               host_free             = to_host(free_mask);
+    const FiniteElement<dim> &fe     = dof_handler.get_fe();
+    const unsigned int        n_nodes = fe.n_dofs_per_cell() / dim;
+    AssertThrow(n_nodes == 4 || n_nodes == 10, ExcMessage("--patch: degree 1 or 2"));
+    const QGaussSimplex<dim>             quadrature(2);
+    FEValues<dim>                        fe_values(mapping, fe, quadrature, update_gradients);
+    const FEValuesExtractors::Vector     displacement(0);
+    std::vector<Tensor<2, dim, Number>>  gradients(quadrature.size());
+    std::vector<types::global_dof_index> dofs(fe.n_dofs_per_cell());
+    for (unsigned int k = 0; k < options.patches.size(); ++k)
+      {
+        const auto      &patch = options.patches[k];
+        const Point<dim> center(patch[0], patch[1], patch[2]);
+        std::ostringstream points, fields[3], cell_j;
+        unsigned int       n_cells = 0;
+        for (const auto &cell : dof_handler.active_cell_iterators())
+          if (cell->is_locally_owned() && cell->center().distance(center) < patch[3])
+            {
+              cell->get_dof_indices(dofs);
+              std::vector<std::array<double, 3 * dim>> node(n_nodes);
+              std::vector<Point<dim>>                  position(n_nodes);
+              for (unsigned int i = 0; i < dofs.size(); ++i)
+                {
+                  const auto [c, n] = fe.system_to_component_index(i);
+                  position[n] = mapping.transform_unit_to_real_cell(cell, fe.unit_support_point(i));
+                  node[n][c]           = host_u(dofs[i]);
+                  node[n][dim + c]     = host_r(dofs[i]);
+                  node[n][2 * dim + c] = host_free(dofs[i]);
+                }
+              for (unsigned int n = 0; n < n_nodes; ++n)
+                {
+                  points << position[n] << '\n';
+                  for (unsigned int f = 0; f < 3; ++f)
+                    fields[f] << node[n][f * dim] << ' ' << node[n][f * dim + 1] << ' '
+                              << node[n][f * dim + 2] << '\n';
+                }
+              fe_values.reinit(cell);
+              fe_values[displacement].get_function_gradients(host_u, gradients);
+              double j_min = 1e300, j_max = -1e300;
+              for (const auto &gradient : gradients)
+                {
+                  Tensor<2, dim> F = H;
+                  for (unsigned int i = 0; i < dim; ++i)
+                    {
+                      F[i][i] += 1.;
+                      for (unsigned int j = 0; j < dim; ++j)
+                        F[i][j] += gradient[i][j];
+                    }
+                  j_min = std::min(j_min, determinant(F));
+                  j_max = std::max(j_max, determinant(F));
+                }
+              cell_j << j_min << ' ' << j_max << '\n';
+              ++n_cells;
+            }
+        if (n_cells == 0)
+          continue;
+        std::ofstream out("patch" + std::to_string(k) + "." + std::to_string(n_patch_outputs) +
+                          "." + std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".vtk");
+        out << "# vtk DataFile Version 3.0\n" << what << "\nASCII\nDATASET UNSTRUCTURED_GRID\n"
+            << "POINTS " << n_cells * n_nodes << " double\n" << points.str() << "CELLS " << n_cells
+            << ' ' << n_cells * (n_nodes + 1) << '\n';
+        for (unsigned int c = 0; c < n_cells; ++c)
+          {
+            out << n_nodes;
+            for (unsigned int n = 0; n < n_nodes; ++n)
+              out << ' ' << c * n_nodes + n;
+            out << '\n';
+          }
+        out << "CELL_TYPES " << n_cells << '\n';
+        for (unsigned int c = 0; c < n_cells; ++c)
+          out << (n_nodes == 4 ? 10 : 24) << '\n';
+        out << "POINT_DATA " << n_cells * n_nodes << '\n';
+        const char *names[3] = {"u", "residual", "free"};
+        for (unsigned int f = 0; f < 3; ++f)
+          out << "VECTORS " << names[f] << " double\n" << fields[f].str();
+        out << "CELL_DATA " << n_cells << "\nSCALARS J double 2\nLOOKUP_TABLE default\n"
+            << cell_j.str();
+      }
+    pcout << "    patch output " << n_patch_outputs << ": " << what << std::endl;
+    ++n_patch_outputs;
+  };
+
   // the substeps of the current step and the one in work
   unsigned int   n_substeps = 1, substep = 0;
   bool           retry = false;
   Tensor<2, dim> path_applied_before;
   // load factor in u and its last increment
-  double load_applied = 0., load_last_increment = 0.;
-  for (unsigned int step = 1; step <= loads.size(); ++step)
+  double load_applied = restart_load_applied, load_last_increment = restart_load_last_increment;
+  for (unsigned int step = options.restart_read + 1; step <= loads.size(); ++step)
     {
       // the load factor of a substep: linear over the step
       const double load_start = (step > 1) ? loads[step - 2] : 0.;
@@ -1387,7 +1586,7 @@ run(const Options &options, const Material &material, const std::string &materia
         (substep + 1 == n_substeps) ?
           loads[step - 1] :
           load_start + (loads[step - 1] - load_start) * (substep + 1) / n_substeps;
-      if (step > 1 && substep == 0 && !retry)
+      if (step > options.restart_read + 1 && substep == 0 && !retry)
         close_step();
       time_step = options.time_step / n_substeps;
       time      = (substep + 1 == n_substeps) ?
@@ -1756,6 +1955,107 @@ run(const Options &options, const Material &material, const std::string &materia
           ++n_newton_total;
           previous_norm = residual_norm;
 
+          // diagnostic (--tangent-check), with K du = R the linear system:
+          // linear: |K du - R| / |R|; curvature v.Kv / (|v| |Kv|) for v = du
+          // and v.Kv / v.v for v = z, the entries of R above half its
+          // largest, each total = volume + surface; for D = (R(u + e du) -
+          // R(u)) / e: cos(D, K du) and |D -+ K du| / |K du| of the total,
+          // the volume and the surface part; |R(u + s du)| / |R|
+          if (options.tangent_check)
+            {
+              const VectorType R0 = residual;
+              VectorType Kd(residual), Kd_volume(residual), Kd_surface(residual), z(residual),
+                Kz(residual), Kz_volume(residual), D(residual);
+              std::array<VectorType, 2> base, moved;
+              for (auto *v : {&base[0], &base[1], &moved[0], &moved[1]})
+                v->reinit(residual);
+              const auto apply = [&](VectorType &total, VectorType &volume, const VectorType &v)
+              {
+                timed_tangent.vmult(total, v);
+                total.scale(free_mask);
+                fine_level.vmult(volume, v);
+                volume.scale(free_mask);
+              };
+              // R of the volume and of the surface tension at u
+              const auto parts = [&](std::array<VectorType, 2> &R)
+              {
+                fine_level.linearize(residual, u);
+                residual.scale(free_mask);
+                R[0] = residual;
+                R[1] = 0.;
+                if (surface)
+                  {
+                    residual = 0.;
+                    add_surface_tension();
+                    residual.scale(free_mask);
+                    R[1] = residual;
+                  }
+              };
+              apply(Kd, Kd_volume, du);
+              Kd_surface = Kd;
+              Kd_surface -= Kd_volume;
+              {
+                LinearAlgebra::ReadWriteVector<Number> rw(locally_owned_dofs);
+                rw.import_elements(R0, VectorOperation::insert);
+                const double largest = R0.linfty_norm();
+                unsigned int n       = 0;
+                for (const auto i : locally_owned_dofs)
+                  if (std::abs(rw(i)) >= 0.5 * largest)
+                    ++n;
+                  else
+                    rw(i) = 0.;
+                z.import_elements(rw, VectorOperation::insert);
+                apply(Kz, Kz_volume, z);
+                const double zz = z * z, zKz = z * Kz, zKz_volume = z * Kz_volume;
+                D = Kd;
+                D -= R0;
+                const double scale = du.l2_norm() * Kd.l2_norm();
+                pcout << std::scientific << std::setprecision(3) << "    tangent check: |du| "
+                      << du.l2_norm() << "  linear " << D.l2_norm() / R0.l2_norm()
+                      << "  curvature du " << (du * Kd) / scale << " = " << (du * Kd_volume) / scale
+                      << " + " << (du * Kd_surface) / scale << "  z ("
+                      << Utilities::MPI::sum(n, comm) << " DoFs) " << zKz / zz << " = "
+                      << zKz_volume / zz << " + " << (zKz - zKz_volume) / zz << std::endl;
+              }
+              parts(base);
+              for (const double e : {1e-1, 1e-3})
+                {
+                  u.add(e, du);
+                  parts(moved);
+                  u.add(-e, du);
+                  for (unsigned int k = 0; k < 2; ++k)
+                    {
+                      moved[k] -= base[k];
+                      moved[k] /= e;
+                    }
+                  D = moved[0];
+                  D += moved[1];
+                  const double cosine = (D * Kd) / (D.l2_norm() * Kd.l2_norm());
+                  const double sign   = cosine < 0. ? 1. : -1.;
+                  D.add(sign, Kd);
+                  moved[0].add(sign, Kd_volume);
+                  moved[1].add(sign, Kd_surface);
+                  pcout << "    tangent check: e " << e << "  cos " << std::fixed
+                        << std::setprecision(6) << cosine << std::scientific << std::setprecision(3)
+                        << "  mismatch " << D.l2_norm() / Kd.l2_norm() << "  volume "
+                        << moved[0].l2_norm() / Kd_volume.l2_norm() << " (|K du| "
+                        << Kd_volume.l2_norm() << ")  surface "
+                        << moved[1].l2_norm() / Kd_surface.l2_norm() << " (|K du| "
+                        << Kd_surface.l2_norm() << ")" << std::endl;
+                }
+              pcout << "    tangent check: |R(u + s du)|/|R|";
+              const double norm = R0.l2_norm();
+              for (const double s : {-0.125, -0.015625, 0.015625, 0.0625, 0.25, 0.5, 1.})
+                {
+                  u.add(s, du);
+                  pcout << "  " << std::defaultfloat << s << ": " << std::scientific
+                        << compute_residual(load) / norm;
+                  u.add(-s, du);
+                }
+              pcout << std::defaultfloat << std::setprecision(6) << std::endl;
+              residual = R0;
+            }
+
           // u + s du with s = 1, 1/2, ... until J > 0 everywhere and, with
           // damping (as ExaDG's Newton solver), |R(s)| < (1 - s / 4) |R|
           u += du;
@@ -1800,10 +2100,14 @@ run(const Options &options, const Material &material, const std::string &materia
           // the hierarchy of the failed step may be the reason
           amg_rebuild_next = true;
           pcout << "  step failed: " << n_substeps << " substeps" << std::endl;
+          write_patches("failed: load step " + std::to_string(step) + ", " +
+                        std::to_string(n_substeps / 2) + " substeps");
           --step;
           continue;
         }
       retry = false;
+      write_patches("converged: load step " + std::to_string(step) + ", substep " +
+                    std::to_string(substep + 1) + " of " + std::to_string(n_substeps));
       if (surface)
         update_surface_tension();
       if (++substep < n_substeps)
@@ -1820,6 +2124,13 @@ run(const Options &options, const Material &material, const std::string &materia
       if (options.output > 0 &&
           (step == loads.size() || (regular_step > 0 && regular_step % options.output == 0)))
         writer.write(u_on_host(load), step, has_path ? time : load);
+      if (step == options.restart_write)
+        {
+          write_restart(step, load_applied, load_last_increment);
+          pcout << "restart: written after load step " << step << ", |u| " << std::setprecision(12)
+                << u.l2_norm() << std::setprecision(6) << std::endl;
+          break;
+        }
     }
   if (!loads.empty())
     close_step();
@@ -2060,6 +2371,22 @@ main(int argc, char *argv[])
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
         options.amg_parameters.push_back(a.substr(12));
+      else if (a == "--tangent-check")
+        options.tangent_check = true;
+      else if (a.rfind("--restart-write=", 0) == 0)
+        options.restart_write = std::stoi(a.substr(16));
+      else if (a.rfind("--restart-read=", 0) == 0)
+        options.restart_read = std::stoi(a.substr(15));
+      else if (a.rfind("--patch=", 0) == 0)
+        {
+          std::array<double, 4> d{};
+          std::stringstream     stream(a.substr(8));
+          unsigned int          n = 0;
+          for (std::string item; n < 4 && std::getline(stream, item, ','); ++n)
+            d[n] = std::stod(item);
+          AssertThrow(n == 4, ExcMessage("--patch needs x,y,z,radius"));
+          options.patches.push_back(d);
+        }
       else if (a.rfind("--residual-cells=", 0) == 0)
         options.residual_cells = std::stoi(a.substr(17));
       else if (a.rfind("--fine-j-cells=", 0) == 0)
@@ -2148,7 +2475,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
