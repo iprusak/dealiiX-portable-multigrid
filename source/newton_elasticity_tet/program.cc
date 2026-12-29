@@ -198,6 +198,7 @@ struct Options
   bool           coarse_state_check   = false; // J of the degree 1 state of the multigrid
   double         coarse_state_cells   = 0.;    // > 0: list the cells with |J1 - mean J| above it
   double         fine_j_cells[2]      = {0., 0.}; // lo < hi: list the cells with fine J outside
+  unsigned int   residual_cells       = 0;        // > 0: print the cells with the largest residual
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -1102,6 +1103,44 @@ run(const Options &options, const Material &material, const std::string &materia
     return norm;
   };
 
+  // diagnostic (--residual-cells=N): the N cells with the largest
+  // (sum of R_i^2 over their DoFs)^(1/2), with their centers and that over |R|
+  const auto print_residual_cells = [&](const double norm)
+  {
+    using N = typename std::decay_t<decltype(residual)>::value_type;
+    LinearAlgebra::distributed::Vector<N, MemorySpace::Host> host(
+      dof_handler.locally_owned_dofs(), DoFTools::extract_locally_relevant_dofs(dof_handler), comm);
+    LinearAlgebra::ReadWriteVector<N> rw(dof_handler.locally_owned_dofs());
+    rw.import_elements(residual, VectorOperation::insert);
+    host.import_elements(rw, VectorOperation::insert);
+    host.update_ghost_values();
+    std::vector<types::global_dof_index> dofs(dof_handler.get_fe().n_dofs_per_cell());
+    std::vector<std::array<double, 4>>   cells; // sum, center
+    for (const auto &cell : dof_handler.active_cell_iterators())
+      if (cell->is_locally_owned())
+        {
+          cell->get_dof_indices(dofs);
+          double sum = 0.;
+          for (const auto i : dofs)
+            sum += double(host(i)) * double(host(i));
+          const Point<dim> center = cell->center();
+          cells.push_back({{sum, center[0], center[1], center[2]}});
+        }
+    const auto larger = [](const auto &a, const auto &b) { return a[0] > b[0]; };
+    const unsigned int n = std::min<std::size_t>(options.residual_cells, cells.size());
+    std::partial_sort(cells.begin(), cells.begin() + n, cells.end(), larger);
+    cells.resize(n);
+    std::vector<std::array<double, 4>> all;
+    for (const auto &part : Utilities::MPI::all_gather(comm, cells))
+      all.insert(all.end(), part.begin(), part.end());
+    std::sort(all.begin(), all.end(), larger);
+    all.resize(std::min<std::size_t>(options.residual_cells, all.size()));
+    pcout << std::setprecision(6);
+    for (const auto &c : all)
+      pcout << "    residual cell " << c[1] << ' ' << c[2] << ' ' << c[3] << "  "
+            << std::sqrt(c[0]) / norm << std::endl;
+  };
+
   // P (row-major) averaged over the box, F (its diagonal, --periodic:
   // row-major), the solid volume reference -> current
   const auto print_macroscopic = [&](const double load)
@@ -1355,6 +1394,8 @@ run(const Options &options, const Material &material, const std::string &materia
       std::vector<double> residual_norms;
       for (; it <= max_newton && !failed; ++it)
         {
+          if (options.residual_cells > 0)
+            print_residual_cells(residual_norm);
           pcout << "  it " << std::setw(2) << it << "  |R| = " << std::scientific
                 << std::setprecision(3) << residual_norm;
           if (it > 0)
@@ -1924,6 +1965,8 @@ main(int argc, char *argv[])
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
         options.amg_parameters.push_back(a.substr(12));
+      else if (a.rfind("--residual-cells=", 0) == 0)
+        options.residual_cells = std::stoi(a.substr(17));
       else if (a.rfind("--fine-j-cells=", 0) == 0)
         {
           // lo,hi: with --coarse-state-check
@@ -2010,7 +2053,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
