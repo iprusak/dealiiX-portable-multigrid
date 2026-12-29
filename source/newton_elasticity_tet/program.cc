@@ -194,6 +194,7 @@ struct Options
   bool           amg_deterministic    = false;
   bool           smoother_eigenvalues = false;
   bool           coarse_state_check   = false; // J of the degree 1 state of the multigrid
+  double         coarse_state_cells   = 0.;    // > 0: list the cells with |J1 - mean J| above it
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -606,6 +607,7 @@ run(const Options &options, const Material &material, const std::string &materia
   };
   Tensor<2, dim> H; // --periodic: of the current load step, of the material on all levels
   std::string coarse_state_text;
+  unsigned int coarse_state_update = 0;
   if (pmg && options.coarse_state_check)
         pmg->coarse_state_monitor = [&](const auto &state_1, const auto &u_fine)
         {
@@ -654,6 +656,17 @@ run(const Options &options, const Material &material, const std::string &materia
           std::array<double, 5> extrema{{1e300, 1e300, 1e300, 1e300, 0.}};
           // cells with J1 <= 0, J1 not finite, J1 < 0.5, |J1 - mean Jp| > 0.1
           std::array<double, 4> counts{{0., 0., 0., 0.}};
+          // per rank: update, center, J1, mean, min and max of the fine J,
+          // diameter, shortest edge, faces at the boundary, their ids
+          std::ofstream cells_file;
+          if (options.coarse_state_cells > 0.)
+            {
+              cells_file.open("coarse_state_cells." +
+                                std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".txt",
+                              std::ios::app);
+              cells_file << std::setprecision(8);
+            }
+          ++coarse_state_update;
           for (const auto &cell : dof_handler.active_cell_iterators())
             if (cell->is_locally_owned())
               {
@@ -662,16 +675,34 @@ run(const Options &options, const Material &material, const std::string &materia
                 const double J_1 = J_of(gradients_1[0]);
                 fe_values_p.reinit(cell);
                 fe_values_p[displacement].get_function_gradients(host_p, gradients_p);
-                double mean = 0., volume = 0.;
+                double mean = 0., volume = 0., min_p = 1e300, max_p = -1e300;
                 for (unsigned int q = 0; q < quadrature_p.size(); ++q)
                   {
                     const double J_p = J_of(gradients_p[q]);
                     extrema[2]       = std::min(extrema[2], J_p);
                     extrema[3]       = std::min(extrema[3], -J_p);
+                    min_p            = std::min(min_p, J_p);
+                    max_p            = std::max(max_p, J_p);
                     mean += J_p * fe_values_p.JxW(q);
                     volume += fe_values_p.JxW(q);
                   }
                 mean /= volume;
+                if (cells_file.is_open() &&
+                    !(std::abs(J_1 - mean) <= options.coarse_state_cells))
+                  {
+                    cells_file << coarse_state_update << ' ' << cell->center() << ' ' << J_1 << ' '
+                               << mean << ' ' << min_p << ' ' << max_p << ' ' << cell->diameter()
+                               << ' ' << cell->minimum_vertex_distance();
+                    unsigned int n_boundary = 0;
+                    std::string  ids;
+                    for (const unsigned int f : cell->face_indices())
+                      if (cell->face(f)->at_boundary())
+                        {
+                          ++n_boundary;
+                          ids += ' ' + std::to_string(cell->face(f)->boundary_id());
+                        }
+                    cells_file << ' ' << n_boundary << ids << '\n';
+                  }
                 if (!std::isfinite(J_1))
                   {
                     counts[1] += 1.;
@@ -1846,6 +1877,11 @@ main(int argc, char *argv[])
         options.amg_parameters.push_back(a.substr(12));
       else if (a == "--coarse-state-check")
         options.coarse_state_check = true;
+      else if (a.rfind("--coarse-state-check=", 0) == 0)
+        {
+          options.coarse_state_check = true;
+          options.coarse_state_cells = std::stod(a.substr(21));
+        }
       else if (a == "--smoother-eigenvalues")
         options.smoother_eigenvalues = true;
       else if (a.rfind("--smoother-eig-iterations=", 0) == 0)
@@ -1915,7 +1951,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
