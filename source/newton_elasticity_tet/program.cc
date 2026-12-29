@@ -189,6 +189,7 @@ struct Options
   bool           macroscopic          = false;
   unsigned int   output               = 0; // every N-th step, 0: none
   double         amg_adaptive         = 0.;
+  unsigned int   pmg_coarsest         = 1;
   bool           amg_timers           = false;
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
@@ -542,7 +543,8 @@ run(const Options &options, const Material &material, const std::string &materia
                                   pmg_level_setup,
                                   options.smoothing_degree,
                                   options.coarse_tolerance,
-                                  options.coarse_solver);
+                                  options.coarse_solver,
+                                  options.pmg_coarsest);
       pmg->set_coarse_timers(options.amg_timers);
       pmg->set_coarse_deterministic(options.amg_deterministic);
       pmg->set_coarse_eigenvalue_iterations(options.amg_eig_iterations);
@@ -1863,6 +1865,8 @@ main(int argc, char *argv[])
         options.amg_every = std::stoi(a.substr(12));
       else if (a.rfind("--amg-assembly=", 0) == 0)
         options.amg_assembly = a.substr(15);
+      else if (a.rfind("--pmg-coarsest=", 0) == 0)
+        options.pmg_coarsest = std::stoi(a.substr(15));
       else if (a.rfind("--amg-adaptive=", 0) == 0)
         options.amg_adaptive = std::stod(a.substr(15));
       else if (a == "--amg-timers")
@@ -1948,7 +1952,7 @@ main(int argc, char *argv[])
                 << " [--cg-monitor=N] [--material=svk|ogden]"
                 << " [--ogden=mu1,alpha1,mu2,alpha2,kappa] [--pmg] [--outer=cg|fcg|gmres]"
                 << " [--gmres-basis=N] [--tangent=float]"
-                << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
+                << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
                 << " [--coarse-state-check[=d]] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"

@@ -102,9 +102,9 @@ struct HexTangentLevels
   }
 
   static Quadrature<dim>
-  make_quadrature()
+  make_quadrature(const unsigned int fe_degree = 1)
   {
-    return QGauss<dim>(2);
+    return QGauss<dim>(fe_degree + 1);
   }
 };
 
@@ -139,7 +139,8 @@ public:
              const LevelSetup                &level_setup,
              const unsigned int               smoothing_degree,
              const double                     coarse_tolerance,
-             const CoarseSolver               coarse_solver = CoarseSolver::cg);
+             const CoarseSolver               coarse_solver   = CoarseSolver::cg,
+             const unsigned int               coarsest_degree = 1);
 
   // experiment: dst += S src added to the operator of level l (0 the
   // coarsest), in its smoother, level residual and coarse CG (not the AMG),
@@ -460,6 +461,8 @@ private:
   const unsigned int smoothing_degree;
   const double       coarse_tolerance;
   const CoarseSolver coarse_solver;
+  // experiment: no levels below this degree, the coarse solver on it
+  const unsigned int coarsest_degree;
 
   std::vector<SmootherType> smoothers;
 
@@ -483,13 +486,15 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   const LevelSetup                &level_setup,
   const unsigned int               smoothing_degree,
   const double                     coarse_tolerance,
-  const CoarseSolver               coarse_solver)
+  const CoarseSolver               coarse_solver,
+  const unsigned int               coarsest_degree)
   : material(material)
   , amg_material(amg_material)
   , level_setup(level_setup)
   , smoothing_degree(smoothing_degree)
   , coarse_tolerance(coarse_tolerance)
   , coarse_solver(coarse_solver)
+  , coarsest_degree(coarsest_degree)
 {
   constexpr int fe_degree = decltype(Levels::degree_of(fine))::value;
   add_coarser_levels<fe_degree>(fine.get_dof_handler().get_triangulation());
@@ -551,14 +556,12 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::TangentPMG(
   if (coarse_solver != CoarseSolver::cg)
     {
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
-      AssertThrow(levels[0].degree == 1,
-                  ExcMessage("The AMG coarse solver needs a level of degree 1."));
       coarse_amg =
         std::make_unique<TangentMueLu<dim, Number, AMGMaterial>>(*levels[0].matrix,
                                                                  *levels[0].transfer_constraints,
                                                                  amg_material,
                                                                  *Levels::make_mapping(),
-                                                                 Levels::make_quadrature());
+                                                                 Levels::make_quadrature(levels[0].degree));
       if (Levels::cell_assembly)
         {
           coarse_amg->cell_assembler   = levels[0].assemble_cells;
@@ -701,6 +704,8 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::add_coarser_levels(
 {
   if constexpr (fe_degree > 1)
     {
+      if (static_cast<unsigned int>(fe_degree) <= coarsest_degree)
+        return;
       constexpr int coarse_degree = Levels::coarse_degree(fe_degree);
       add_coarser_levels<coarse_degree>(triangulation);
 

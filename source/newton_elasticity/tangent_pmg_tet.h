@@ -48,8 +48,8 @@ struct TetTangentLevels
 
   static constexpr bool cell_assembly = true;
 
-  // of the assembly of the AMG matrix on the host: the gradients and the tangent are
-  // constant on a cell
+  // of the assembly of the AMG matrix on the host: on degree 1 the gradients
+  // and the tangent are constant on a cell
   static std::unique_ptr<Mapping<dim>>
   make_mapping()
   {
@@ -57,9 +57,9 @@ struct TetTangentLevels
   }
 
   static Quadrature<dim>
-  make_quadrature()
+  make_quadrature(const unsigned int fe_degree = 1)
   {
-    return QGaussSimplex<dim>(1);
+    return QGaussSimplex<dim>(fe_degree == 1 ? 1 : fe_degree + 1);
   }
 };
 
