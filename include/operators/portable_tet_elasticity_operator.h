@@ -295,10 +295,10 @@ namespace Portable
     // evaluate_residual_and_linearize(), added on the device as
     // ElasticityOperator::add_linearized_matrix(): matrix.add(row, column,
     // value) with the DoF indices of the vectors of this operator; rows and
-    // columns of constrained and prescribed DoFs left out. Degree 1 only: the
-    // gradients are constant on a cell, so a thread per cell sums
-    // A[e][a][c][b] = JxW (P'(e_c x e_b))[e][a] over the points and adds
-    // grad phi_i . A grad phi_k. Not at storage level 0.
+    // columns of constrained and prescribed DoFs left out. Element layout
+    // only: a thread per cell computes A[e][a][c][b] = JxW (P'(e_c x e_b))[e][a]
+    // at each point and adds the sum of grad phi_i . A grad phi_k over the
+    // points, column by column. Not at storage level 0.
     template <typename MatrixAccess>
     void
     add_linearized_matrix(const MatrixAccess &matrix) const;
@@ -1070,7 +1070,7 @@ namespace Portable
   TetElasticityOperator<fe_degree, number, Material, n_q_points, layout>::add_linearized_matrix(
     const MatrixAccess &matrix) const
   {
-    AssertThrow(fe_degree == 1, ExcNotImplemented());
+    AssertThrow(layout == Benchmark::TetLayout::element, ExcNotImplemented());
     AssertThrow(!linearization_from_solution,
                 ExcMessage(
                   "add_linearized_matrix() reads the stored data: not at storage level 0."));
@@ -1078,7 +1078,7 @@ namespace Portable
                 ExcMessage(
                   "add_linearized_matrix() needs evaluate_residual_and_linearize() first"));
 
-    if constexpr (fe_degree == 1 && !linearization_from_solution)
+    if constexpr (layout == Benchmark::TetLayout::element && !linearization_from_solution)
       {
         constexpr unsigned int nm = n_shape_functions;
         constexpr unsigned int nq = n_q_points;
@@ -1105,12 +1105,8 @@ namespace Portable
               for (unsigned int a = 0; a < 3; ++a)
                 J[d][a] = G(10 * cell + 1 + 3 * d + a);
 
-            number A[3][3][3][3];
-            for (unsigned int e = 0; e < 3; ++e)
-              for (unsigned int a = 0; a < 3; ++a)
-                for (unsigned int c = 0; c < 3; ++c)
-                  for (unsigned int b = 0; b < 3; ++b)
-                    A[e][a][c][b] = 0.;
+            // A[q][e][a][c][b] = JxW dP_ea / dF_cb
+            number A[nq][3][3][3][3];
             for (unsigned int q = 0; q < nq; ++q)
               {
                 const auto prepared =
@@ -1128,16 +1124,16 @@ namespace Portable
                         PointLinearization::linearized_stress(point_material, prepared, direction);
                       for (unsigned int e = 0; e < 3; ++e)
                         for (unsigned int a = 0; a < 3; ++a)
-                          A[e][a][c][b] += JxW * dP[e][a];
+                          A[q][e][a][c][b] = JxW * dP[e][a];
                     }
               }
 
-            // the gradients, constant on the cell
-            number grad[nm][3];
-            for (unsigned int i = 0; i < nm; ++i)
-              for (unsigned int a = 0; a < 3; ++a)
-                grad[i][a] =
-                  db(i) * J[0][a] + db(nq * nm + i) * J[1][a] + db(2 * nq * nm + i) * J[2][a];
+            number grad[nq][nm][3];
+            for (unsigned int q = 0; q < nq; ++q)
+              for (unsigned int i = 0; i < nm; ++i)
+                for (unsigned int a = 0; a < 3; ++a)
+                  grad[q][i][a] = db(q * nm + i) * J[0][a] + db((nq + q) * nm + i) * J[1][a] +
+                                  db((2 * nq + q) * nm + i) * J[2][a];
 
             for (unsigned int c = 0; c < 3; ++c)
               for (unsigned int k = 0; k < nm; ++k)
@@ -1145,12 +1141,23 @@ namespace Portable
                   const unsigned int column = indices((3 * cell + c) * nm + k);
                   if (column & skipped)
                     continue;
-                  // M[e][a] = (A grad phi_k)[e][a]
-                  number M[3][3];
+                  number entries[3][nm];
                   for (unsigned int e = 0; e < 3; ++e)
-                    for (unsigned int a = 0; a < 3; ++a)
-                      M[e][a] = A[e][a][c][0] * grad[k][0] + A[e][a][c][1] * grad[k][1] +
-                                A[e][a][c][2] * grad[k][2];
+                    for (unsigned int i = 0; i < nm; ++i)
+                      entries[e][i] = 0.;
+                  for (unsigned int q = 0; q < nq; ++q)
+                    for (unsigned int e = 0; e < 3; ++e)
+                      {
+                        // M[a] = (A grad phi_k)[e][a]
+                        number M[3];
+                        for (unsigned int a = 0; a < 3; ++a)
+                          M[a] = A[q][e][a][c][0] * grad[q][k][0] +
+                                 A[q][e][a][c][1] * grad[q][k][1] +
+                                 A[q][e][a][c][2] * grad[q][k][2];
+                        for (unsigned int i = 0; i < nm; ++i)
+                          entries[e][i] +=
+                            grad[q][i][0] * M[0] + grad[q][i][1] * M[1] + grad[q][i][2] * M[2];
+                      }
                   for (unsigned int e = 0; e < 3; ++e)
                     for (unsigned int i = 0; i < nm; ++i)
                       {
@@ -1159,8 +1166,7 @@ namespace Portable
                           continue;
                         matrix.add(row & internal::tet_dof_index_mask,
                                    column & internal::tet_dof_index_mask,
-                                   grad[i][0] * M[e][0] + grad[i][1] * M[e][1] +
-                                     grad[i][2] * M[e][2]);
+                                   entries[e][i]);
                       }
                 }
           });

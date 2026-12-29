@@ -123,7 +123,8 @@ template <int dim, typename Access, typename Number>
 struct SurfaceFaceAssembler
 {
   using Space                            = MemorySpace::Default::kokkos_space;
-  static constexpr unsigned int max_dofs = dim * (1u << dim);
+  // degree 1 on hexahedra, up to degree 2 on tetrahedra
+  static constexpr unsigned int max_dofs = (dim == 3) ? 30 : dim * (1u << dim);
 
   Access                                     access;
   Kokkos::View<const unsigned int **, Space> dofs;       // [face][i], as rows of Access
@@ -909,7 +910,8 @@ TangentMueLu<dim, Number, Material>::setup_surface()
 {
   const FiniteElement<dim> &fe = dof_handler.get_fe();
   const unsigned int        n  = fe.n_dofs_per_cell();
-  AssertThrow(fe.is_primitive() && n <= dim * (1u << dim), ExcNotImplemented());
+  AssertThrow(fe.is_primitive() && n <= (SurfaceFaceAssembler<dim, CellAccess, Number>::max_dofs),
+              ExcNotImplemented());
 
   // as on the host
   const Quadrature<dim - 1> face_quadrature =
