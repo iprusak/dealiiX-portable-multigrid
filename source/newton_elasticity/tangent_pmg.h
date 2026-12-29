@@ -281,6 +281,9 @@ public:
   // their first application, and keep the largest one per level (0: no
   // smoother on that level)
   bool                report_smoother_eigenvalues = false;
+  // diagnostic: called in update() with the state of level 0 and the fine u,
+  // before the AMG is rebuilt
+  std::function<void(const VectorType &, const VectorType &)> coarse_state_monitor;
   std::vector<double> smoother_max_eigenvalue;
 
   void
@@ -787,6 +790,9 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::update(const VectorType 
       if (levels[l].linearize_addition)
         levels[l].linearize_addition(levels[l].state);
     }
+
+  if (coarse_state_monitor && n > 1)
+    coarse_state_monitor(levels[0].state, u_fine);
 
 #ifdef DEAL_II_TRILINOS_WITH_TPETRA_MUELU
   if (coarse_amg && rebuild_coarse_amg)

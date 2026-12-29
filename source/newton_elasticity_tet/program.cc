@@ -193,6 +193,7 @@ struct Options
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
   bool           smoother_eigenvalues = false;
+  bool           coarse_state_check   = false; // J of the degree 1 state of the multigrid
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -604,6 +605,98 @@ run(const Options &options, const Material &material, const std::string &materia
     return H;
   };
   Tensor<2, dim> H; // --periodic: of the current load step, of the material on all levels
+  std::string coarse_state_text;
+  if (pmg && options.coarse_state_check)
+        pmg->coarse_state_monitor = [&](const auto &state_1, const auto &u_fine)
+        {
+          // J = det(I + H + grad u) of the degree 1 state (one value per cell)
+          // and of the fine state (4 points per cell)
+          const DoFHandler<dim> &dof_handler_1 = pmg->level_dof_handler(0);
+          const auto             to_host       = [&](const DoFHandler<dim> &dh, const auto &v)
+          {
+            using N = typename std::decay_t<decltype(v)>::value_type;
+            LinearAlgebra::distributed::Vector<N, MemorySpace::Host> host(
+              dh.locally_owned_dofs(), DoFTools::extract_locally_relevant_dofs(dh), comm);
+            LinearAlgebra::ReadWriteVector<N> rw(dh.locally_owned_dofs());
+            rw.import_elements(v, VectorOperation::insert);
+            host.import_elements(rw, VectorOperation::insert);
+            host.update_ghost_values();
+            return host;
+          };
+          const auto                       host_1 = to_host(dof_handler_1, state_1);
+          const auto                       host_p = to_host(dof_handler, u_fine);
+          const QGaussSimplex<dim>         quadrature_1(1), quadrature_p(2);
+          FEValues<dim>                    fe_values_1(mapping,
+                                    dof_handler_1.get_fe(),
+                                    quadrature_1,
+                                    update_gradients);
+          FEValues<dim>                    fe_values_p(mapping,
+                                    dof_handler.get_fe(),
+                                    quadrature_p,
+                                    update_gradients | update_JxW_values);
+          const FEValuesExtractors::Vector displacement(0);
+          using N1 = typename std::decay_t<decltype(state_1)>::value_type;
+          using Np = typename std::decay_t<decltype(u_fine)>::value_type;
+          std::vector<Tensor<2, dim, N1>> gradients_1(1);
+          std::vector<Tensor<2, dim, Np>> gradients_p(quadrature_p.size());
+          const auto                      J_of = [&](const auto &gradient)
+          {
+            Tensor<2, dim> F = H;
+            for (unsigned int i = 0; i < dim; ++i)
+              {
+                F[i][i] += 1.;
+                for (unsigned int j = 0; j < dim; ++j)
+                  F[i][j] += gradient[i][j];
+              }
+            return determinant(F);
+          };
+          // min J1, -max J1, min Jp, -max Jp, -max |J1 - mean Jp|
+          std::array<double, 5> extrema{{1e300, 1e300, 1e300, 1e300, 0.}};
+          // cells with J1 <= 0, J1 not finite, J1 < 0.5, |J1 - mean Jp| > 0.1
+          std::array<double, 4> counts{{0., 0., 0., 0.}};
+          for (const auto &cell : dof_handler.active_cell_iterators())
+            if (cell->is_locally_owned())
+              {
+                fe_values_1.reinit(cell->as_dof_handler_iterator(dof_handler_1));
+                fe_values_1[displacement].get_function_gradients(host_1, gradients_1);
+                const double J_1 = J_of(gradients_1[0]);
+                fe_values_p.reinit(cell);
+                fe_values_p[displacement].get_function_gradients(host_p, gradients_p);
+                double mean = 0., volume = 0.;
+                for (unsigned int q = 0; q < quadrature_p.size(); ++q)
+                  {
+                    const double J_p = J_of(gradients_p[q]);
+                    extrema[2]       = std::min(extrema[2], J_p);
+                    extrema[3]       = std::min(extrema[3], -J_p);
+                    mean += J_p * fe_values_p.JxW(q);
+                    volume += fe_values_p.JxW(q);
+                  }
+                mean /= volume;
+                if (!std::isfinite(J_1))
+                  {
+                    counts[1] += 1.;
+                    continue;
+                  }
+                extrema[0] = std::min(extrema[0], J_1);
+                extrema[1] = std::min(extrema[1], -J_1);
+                extrema[4] = std::min(extrema[4], -std::abs(J_1 - mean));
+                counts[0] += (J_1 <= 0.);
+                counts[2] += (J_1 < 0.5);
+                counts[3] += (std::abs(J_1 - mean) > 0.1);
+              }
+          std::array<double, 5> e;
+          std::array<double, 4> c;
+          MPI_Allreduce(extrema.data(), e.data(), 5, MPI_DOUBLE, MPI_MIN, comm);
+          MPI_Allreduce(counts.data(), c.data(), 4, MPI_DOUBLE, MPI_SUM, comm);
+          std::ostringstream text;
+          text << std::setprecision(4) << " (degree 1 state: J " << e[0] << " to " << -e[1]
+               << ", fine J " << e[2] << " to " << -e[3] << ", max |J1 - mean J| " << -e[4]
+               << ", cells J1<=0 " << c[0] << " not finite " << c[1] << " J1<0.5 " << c[2]
+               << " |J1 - mean J|>0.1 " << c[3] << ")";
+          coarse_state_text = text.str();
+          if (c[0] + c[1] > 0.)
+            pcout << std::endl << "  degree 1 state inadmissible:" << coarse_state_text << std::endl;
+        };
   const auto     set_macroscopic_gradient = [&](const Tensor<2, dim> &new_H)
   {
     if constexpr (periodic)
@@ -1434,6 +1527,7 @@ run(const Options &options, const Material &material, const std::string &materia
           if (pmg)
             {
               pcout << " (coarse CG " << pmg->n_coarse_iterations << ")";
+              pcout << coarse_state_text;
               if (options.smoother_eigenvalues)
                 {
                   pcout << " (smoother lambda_max";
@@ -1750,6 +1844,8 @@ main(int argc, char *argv[])
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
         options.amg_parameters.push_back(a.substr(12));
+      else if (a == "--coarse-state-check")
+        options.coarse_state_check = true;
       else if (a == "--smoother-eigenvalues")
         options.smoother_eigenvalues = true;
       else if (a.rfind("--smoother-eig-iterations=", 0) == 0)
@@ -1819,7 +1915,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
