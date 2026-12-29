@@ -194,6 +194,7 @@ struct Options
   bool           device_memory        = false;
   bool           amg_deterministic    = false;
   bool           smoother_eigenvalues = false;
+  bool           coarse_from_fine     = false; // degree 1 level linearized at the fine F
   bool           coarse_state_check   = false; // J of the degree 1 state of the multigrid
   double         coarse_state_cells   = 0.;    // > 0: list the cells with |J1 - mean J| above it
   unsigned int   amg_eig_iterations   = 30;
@@ -610,6 +611,43 @@ run(const Options &options, const Material &material, const std::string &materia
   Tensor<2, dim> H; // --periodic: of the current load step, of the material on all levels
   std::string coarse_state_text;
   unsigned int coarse_state_update = 0;
+  // experiment (--coarse-from-fine): the stored data of the degree 1 level
+  // from grad u of the fine u at its quadrature points, not from the
+  // interpolated state
+  if (pmg && options.coarse_from_fine)
+    {
+      if constexpr (degree == 2 && !periodic)
+        {
+          using CoarseLevel =
+            typename TetTangentLevels<PMGNumber, PMGMaterial>::template Operator<1>;
+          using Sampler = Portable::TetElasticityOperator<degree,
+                                                          PMGNumber,
+                                                          PMGMaterial,
+                                                          Portable::default_tet_n_q_points<1>>;
+          AssertThrow(pmg->n_levels() == 2 && Sampler::n_linearization_components > 0,
+                      ExcMessage("--coarse-from-fine needs the levels 2, 1 and stored data."));
+          auto *coarse = dynamic_cast<CoarseLevel *>(&pmg->level_operator(0));
+          AssertThrow(coarse != nullptr, ExcInternalError());
+          const auto sampler =
+            std::make_shared<Sampler>(dof_handler,
+                                      pmg_constraints,
+                                      QGaussSimplex<dim>(2), // of degree 1
+                                      pmg_material,
+                                      prescribed);
+          const auto sampler_residual = std::make_shared<PMGVector>();
+          sampler->initialize_dof_vector(*sampler_residual);
+          pmg->coarse_linearization =
+            [coarse, sampler, sampler_residual](const PMGVector &u_fine, const PMGVector &state)
+          {
+            sampler->evaluate_residual_and_linearize(*sampler_residual, u_fine);
+            coarse->linearize_shared(state, *sampler);
+          };
+          pcout << "p-multigrid: degree 1 level linearized at the fine deformation gradient"
+                << std::endl;
+        }
+      else
+        AssertThrow(false, ExcMessage("--coarse-from-fine: degree 2, not periodic."));
+    }
   if (pmg && options.coarse_state_check)
         pmg->coarse_state_monitor = [&](const auto &state_1, const auto &u_fine)
         {
@@ -1865,6 +1903,8 @@ main(int argc, char *argv[])
         options.amg_every = std::stoi(a.substr(12));
       else if (a.rfind("--amg-assembly=", 0) == 0)
         options.amg_assembly = a.substr(15);
+      else if (a == "--coarse-from-fine")
+        options.coarse_from_fine = true;
       else if (a.rfind("--pmg-coarsest=", 0) == 0)
         options.pmg_coarsest = std::stoi(a.substr(15));
       else if (a.rfind("--amg-adaptive=", 0) == 0)

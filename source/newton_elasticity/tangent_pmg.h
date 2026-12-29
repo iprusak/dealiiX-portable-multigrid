@@ -285,6 +285,17 @@ public:
   // diagnostic: called in update() with the state of level 0 and the fine u,
   // before the AMG is rebuilt
   std::function<void(const VectorType &, const VectorType &)> coarse_state_monitor;
+  // experiment: linearizes level 0 from the fine u (and its own state)
+  // instead of at its interpolated state
+  std::function<void(const VectorType &, const VectorType &)> coarse_linearization;
+
+  // the operator of a coarser level, as created by add_coarser_levels()
+  LevelMatrixType &
+  level_operator(const unsigned int l)
+  {
+    AssertThrow(levels[l].owned_matrix, ExcMessage("The finest level has no operator here."));
+    return *levels[l].owned_matrix;
+  }
   std::vector<double> smoother_max_eigenvalue;
 
   void
@@ -791,7 +802,10 @@ TangentPMG<dim, Number, Material, Levels, AMGMaterial>::update(const VectorType 
       const SolverTimings::Scope timing("update: coarser levels, state + linearize");
       const VectorType          &u_above = (l + 1 == n - 1) ? u_fine : levels[l + 1].state;
       levels[l].transfer->interpolate(levels[l].state, u_above);
-      levels[l].linearize(levels[l].state);
+      if (l == 0 && coarse_linearization)
+        coarse_linearization(u_fine, levels[l].state);
+      else
+        levels[l].linearize(levels[l].state);
       if (levels[l].linearize_addition)
         levels[l].linearize_addition(levels[l].state);
     }
