@@ -105,6 +105,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -202,8 +203,11 @@ struct Options
   bool           tangent_check        = false;    // K du against differences of R along du
   bool           cycle_breaker        = false;    // half a Newton step where |R| alternates
   bool           hybrid_damping       = false;    // undamped until |R| alternates or jumps
+  double         surfactant_smoothing = 0.;       // > 0: isotherm slope blended for |Gamma - 1| below it
+  bool           freeze_branches      = false;    // isotherm branch of each face fixed in a Newton solve
   unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
   unsigned int   restart_read         = 0;        // > 0: start after this step from its files
+  unsigned int   restart_every        = 0;        // > 0: files of each N-th step, the run goes on
   std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
@@ -275,6 +279,68 @@ diagonal(const Tensor<2, dim> &F)
 
 
 // Material: an AffineGradientMaterial with --periodic
+// experiments on the kink of the Wiechert isotherm at Gamma = 1 (slope -m1
+// below, -m2 above): --surfactant-smoothing=delta blends the slope linearly
+// for |Gamma - 1| < delta (gamma is C^1, unchanged outside); --freeze-branches
+// takes the line of the side stored for each face (the two agree at Gamma = 1)
+template <typename Number>
+struct RegularizedWiechertSurfaceTension
+{
+  Portable::WiechertSurfactant<Number>                                                        model;
+  Kokkos::View<const Portable::SurfactantState<Number> *, MemorySpace::Default::kokkos_space> states;
+  Number                                                                                      dt;
+  Number                                                                                      smoothing;
+  bool                                                                                        frozen;
+  Kokkos::View<const signed char *, MemorySpace::Default::kokkos_space>                       side;
+
+  DEAL_II_HOST_DEVICE void
+  isotherm(const unsigned int face, const Number concentration, Number &gamma, Number &slope) const
+  {
+    const Number x = concentration - Number(1.);
+    if (concentration >= model.concentration_max)
+      {
+        gamma = model.gamma_min;
+        slope = Number(0.);
+      }
+    else if (frozen ? side(face) < 0 : x <= -smoothing)
+      {
+        gamma = model.gamma_eq - model.m1 * x;
+        slope = -model.m1;
+      }
+    else if (frozen || x >= smoothing)
+      {
+        gamma = model.gamma_eq - model.m2 * x;
+        slope = -model.m2;
+      }
+    else
+      {
+        const Number t = x + smoothing;
+        const Number b = (model.m2 - model.m1) / (Number(2.) * smoothing);
+        slope          = -model.m1 - b * t;
+        gamma          = model.gamma_eq + model.m1 * smoothing - model.m1 * t - Number(0.5) * b * t * t;
+      }
+  }
+
+  DEAL_II_HOST_DEVICE Number
+  operator()(const unsigned int face, const Number area) const
+  {
+    Number gamma, slope;
+    isotherm(face, model.advance(states(face), area, dt).concentration, gamma, slope);
+    return gamma;
+  }
+
+  DEAL_II_HOST_DEVICE Number
+  derivative(const unsigned int face, const Number area) const
+  {
+    const Portable::SurfactantUpdate<Number> update = model.advance(states(face), area, dt);
+    Number                                   gamma, slope;
+    isotherm(face, update.concentration, gamma, slope);
+    return slope * update.derivative;
+  }
+};
+
+
+
 template <int degree, typename Material>
 int
 run(const Options &options, const Material &material, const std::string &material_description)
@@ -915,6 +981,10 @@ run(const Options &options, const Material &material, const std::string &materia
             << (options.surface_tangent ? "consistent tangent" : "dead load");
       if (wiechert && options.surfactant_scaling != 1.)
         pcout << ", surfactant scaled by " << options.surfactant_scaling;
+      if (wiechert && options.surfactant_smoothing > 0.)
+        pcout << ", isotherm slope blended for |Gamma - 1| < " << options.surfactant_smoothing;
+      if (wiechert && options.freeze_branches)
+        pcout << ", isotherm branches frozen in a Newton solve";
       pcout << std::endl;
     }
 
@@ -1070,6 +1140,33 @@ run(const Options &options, const Material &material, const std::string &materia
   const unsigned int     max_newton    = options.newton_max;
   constexpr unsigned int max_step_cuts = 10;
 
+  // --freeze-branches: the side of Gamma = 1 of each face (-1 below, 1 above),
+  // set from Gamma at the areas of the last residual; returns the number of
+  // faces that changed
+  Kokkos::View<signed char *, MemorySpace::Default::kokkos_space> surfactant_sides(
+    "surfactant sides", surface ? surface->n_faces() : 0);
+  const auto update_sides = [&]()
+  {
+    const auto states = Kokkos::create_mirror_view(surfactant_states);
+    const auto areas  = Kokkos::create_mirror_view(surface->areas());
+    const auto sides  = Kokkos::create_mirror_view(surfactant_sides);
+    Kokkos::deep_copy(states, surfactant_states);
+    Kokkos::deep_copy(areas, surface->areas());
+    Kokkos::deep_copy(sides, surfactant_sides);
+    unsigned long long changed = 0;
+    for (std::size_t f = 0; f < sides.extent(0); ++f)
+      {
+        const signed char side =
+          surfactant.advance(states(f), areas(f), Number(time_step)).concentration < Number(1.) ? -1 : 1;
+        changed += side != sides(f);
+        sides(f) = side;
+      }
+    Kokkos::deep_copy(surfactant_sides, sides);
+    return Utilities::MPI::sum(changed, comm);
+  };
+  const auto branches_frozen = [&]()
+  { return options.freeze_branches && wiechert && time >= options.equilibration_time; };
+
   // gamma while equilibrating (and for --surface-tension=constant after it)
   const auto ramped_gamma = [&]()
   {
@@ -1083,7 +1180,18 @@ run(const Options &options, const Material &material, const std::string &materia
   {
     const SolverTimings::Scope timing("residual + linearize: surface tension");
     surface->set_macroscopic_gradient(H);
-    if (wiechert && time >= options.equilibration_time)
+    if (wiechert && time >= options.equilibration_time &&
+        (options.surfactant_smoothing > 0. || options.freeze_branches))
+      surface->add_residual(residual,
+                            u,
+                            RegularizedWiechertSurfaceTension<Number>{
+                              surfactant,
+                              surfactant_states,
+                              Number(time_step),
+                              Number(options.surfactant_smoothing),
+                              options.freeze_branches,
+                              surfactant_sides});
+    else if (wiechert && time >= options.equilibration_time)
       surface->add_residual(residual,
                             u,
                             Portable::WiechertSurfaceTension<Number>{surfactant,
@@ -1426,8 +1534,19 @@ run(const Options &options, const Material &material, const std::string &materia
   time_setup = total_timer.wall_time();
   // diagnostic (--restart-write=N, --restart-read=N): the state after step N
   // in restart.<rank>.bin, for a run with the same mesh, ranks and options
-  const std::string restart_file =
-    "restart." + std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".bin";
+  // --restart-every=N: restart-<step>.<rank>.bin after each N-th step,
+  // read by --restart-read=<step> before restart.<rank>.bin
+  const std::string restart_rank = std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".bin";
+  const auto        step_restart_file = [&](const unsigned int step)
+  { return "restart-" + std::to_string(step) + "." + restart_rank; };
+  std::string restart_file = "restart." + restart_rank;
+  if (options.restart_read > 0)
+    {
+      // the same choice on all ranks
+      const bool found = std::ifstream(step_restart_file(options.restart_read)).good();
+      if (Utilities::MPI::min(found ? 1 : 0, comm) == 1)
+        restart_file = step_restart_file(options.restart_read);
+    }
   const auto restart_scalars = [&](double load_applied, double load_last_increment)
   {
     std::vector<double> d;
@@ -1441,7 +1560,10 @@ run(const Options &options, const Material &material, const std::string &materia
     return d;
   };
   const auto write_restart =
-    [&](const unsigned int step, const double load_applied, const double load_last_increment)
+    [&](const unsigned int step,
+        const double       load_applied,
+        const double       load_last_increment,
+        const std::string &restart_file)
   {
     std::ofstream out(restart_file, std::ios::binary);
     const auto    put = [&](const auto *data, const std::size_t n)
@@ -1735,6 +1857,17 @@ run(const Options &options, const Material &material, const std::string &materia
       std::vector<double> residual_norms;
       // --hybrid-damping: this step is damped from here on
       bool hybrid_damped = false;
+      // --freeze-branches: the sides at the first guess; after convergence
+      // the sides are updated and the solve goes on until none changes
+      // (at most 10 times); the |R| tests start again at pass_start
+      unsigned int branch_passes = 0;
+      std::size_t  pass_start    = 0;
+      if (branches_frozen() && !failed)
+        {
+          update_sides();
+          residual_norm = compute_residual(load);
+          failed        = !std::isfinite(residual_norm);
+        }
       for (; it <= max_newton && !failed; ++it)
         {
           if (options.residual_cells > 0)
@@ -1750,13 +1883,30 @@ run(const Options &options, const Material &material, const std::string &materia
           if (residual_norm <= newton_target)
             {
               pcout << std::endl;
+              if (branches_frozen() && branch_passes < 10)
+                {
+                  const auto changed = update_sides();
+                  if (changed > 0)
+                    {
+                      ++branch_passes;
+                      residual_norm = compute_residual(load);
+                      pcout << "        branches: " << changed << " faces change side, |R| = "
+                            << std::scientific << std::setprecision(3) << residual_norm
+                            << std::defaultfloat << std::endl;
+                      residual_norms.push_back(residual_norm);
+                      previous_norm = residual_norm;
+                      pass_start    = it + 1;
+                      hybrid_damped = false;
+                      continue;
+                    }
+                }
               converged = true;
               break;
             }
           // damped steps that gain less than 5 % in 5 iterations: the step
           // fails at once (a nearly singular tangent, steps of 1/64 only)
           residual_norms.push_back(residual_norm);
-          if (options.damping && can_halve && it >= 5 &&
+          if (options.damping && can_halve && it >= pass_start + 5 &&
               residual_norm > 0.95 * residual_norms[it - 5])
             {
               pcout << std::endl << "  Newton stagnates" << std::endl;
@@ -2113,7 +2263,8 @@ run(const Options &options, const Material &material, const std::string &materia
           {
             return std::abs(residual_norms[i] - residual_norms[i - 2]) < 0.02 * residual_norms[i];
           };
-          const bool cycle = options.cycle_breaker && it >= 3 && repeats(it) && repeats(it - 1);
+          const bool cycle =
+            options.cycle_breaker && it >= pass_start + 3 && repeats(it) && repeats(it - 1);
           if (cycle)
             pcout << "        |R| alternates: step length 0.5" << std::endl;
           // experiment (--hybrid-damping, with --no-damping): once |R|
@@ -2121,14 +2272,16 @@ run(const Options &options, const Material &material, const std::string &materia
           // rest of the step is damped against the largest of the last 3 |R|
           if (options.hybrid_damping && !hybrid_damped &&
               (cycle || residual_norms[it] >
-                          50. * *std::min_element(residual_norms.begin(), residual_norms.end())))
+                          50. * *std::min_element(residual_norms.begin() + pass_start,
+                                                  residual_norms.end())))
             {
               hybrid_damped = true;
               pcout << "        hybrid: damped from here" << std::endl;
             }
           const double damping_reference =
             hybrid_damped ?
-              *std::max_element(residual_norms.end() - std::min<std::size_t>(3, residual_norms.size()),
+              *std::max_element(residual_norms.end() -
+                                  std::min<std::size_t>(3, residual_norms.size() - pass_start),
                                 residual_norms.end()) :
               previous_norm;
           double step_length = cycle ? 0.5 : 1.;
@@ -2197,9 +2350,18 @@ run(const Options &options, const Material &material, const std::string &materia
       if (options.output > 0 &&
           (step == loads.size() || (regular_step > 0 && regular_step % options.output == 0)))
         writer.write(u_on_host(load), step, has_path ? time : load);
+      if (options.restart_every > 0 && step % options.restart_every == 0)
+        {
+          // complete files only: written under another name first
+          const std::string name = step_restart_file(step);
+          write_restart(step, load_applied, load_last_increment, name + ".part");
+          AssertThrow(std::rename((name + ".part").c_str(), name.c_str()) == 0,
+                      ExcMessage("cannot rename " + name + ".part"));
+          pcout << "  restart: files of load step " << step << std::endl;
+        }
       if (step == options.restart_write)
         {
-          write_restart(step, load_applied, load_last_increment);
+          write_restart(step, load_applied, load_last_increment, "restart." + restart_rank);
           pcout << "restart: written after load step " << step << ", |u| " << std::setprecision(12)
                 << u.l2_norm() << std::setprecision(6) << std::endl;
           break;
@@ -2450,10 +2612,16 @@ main(int argc, char *argv[])
         options.cycle_breaker = true;
       else if (a == "--hybrid-damping")
         options.hybrid_damping = options.cycle_breaker = true;
+      else if (a.rfind("--surfactant-smoothing=", 0) == 0)
+        options.surfactant_smoothing = std::stod(a.substr(23));
+      else if (a == "--freeze-branches")
+        options.freeze_branches = true;
       else if (a.rfind("--restart-write=", 0) == 0)
         options.restart_write = std::stoi(a.substr(16));
       else if (a.rfind("--restart-read=", 0) == 0)
         options.restart_read = std::stoi(a.substr(15));
+      else if (a.rfind("--restart-every=", 0) == 0)
+        options.restart_every = std::stoi(a.substr(16));
       else if (a.rfind("--patch=", 0) == 0)
         {
           std::array<double, 4> d{};
