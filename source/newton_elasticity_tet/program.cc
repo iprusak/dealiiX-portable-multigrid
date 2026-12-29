@@ -1104,41 +1104,136 @@ run(const Options &options, const Material &material, const std::string &materia
   };
 
   // diagnostic (--residual-cells=N): the N cells with the largest
-  // (sum of R_i^2 over their DoFs)^(1/2), with their centers and that over |R|
+  // (sum of R_i^2 over their DoFs)^(1/2), with their centers and that over |R|;
+  // then J of u at 4 points (min, max), the DoF with the largest |R_i| (its
+  // component, support point, |R_i| / |R|) and per boundary face its id and
+  // the area ratio ||cof(F) N|| at 3 points (min, max)
   const auto print_residual_cells = [&](const double norm)
   {
     using N = typename std::decay_t<decltype(residual)>::value_type;
-    LinearAlgebra::distributed::Vector<N, MemorySpace::Host> host(
-      dof_handler.locally_owned_dofs(), DoFTools::extract_locally_relevant_dofs(dof_handler), comm);
-    LinearAlgebra::ReadWriteVector<N> rw(dof_handler.locally_owned_dofs());
-    rw.import_elements(residual, VectorOperation::insert);
-    host.import_elements(rw, VectorOperation::insert);
-    host.update_ghost_values();
-    std::vector<types::global_dof_index> dofs(dof_handler.get_fe().n_dofs_per_cell());
-    std::vector<std::array<double, 4>>   cells; // sum, center
+    const auto to_host = [&](const auto &v)
+    {
+      LinearAlgebra::distributed::Vector<N, MemorySpace::Host> host(
+        dof_handler.locally_owned_dofs(),
+        DoFTools::extract_locally_relevant_dofs(dof_handler),
+        comm);
+      LinearAlgebra::ReadWriteVector<N> rw(dof_handler.locally_owned_dofs());
+      rw.import_elements(v, VectorOperation::insert);
+      host.import_elements(rw, VectorOperation::insert);
+      host.update_ghost_values();
+      return host;
+    };
+    const auto                host_r = to_host(residual);
+    const auto                host_u = to_host(u);
+    const FiniteElement<dim> &fe     = dof_handler.get_fe();
+    std::vector<types::global_dof_index> dofs(fe.n_dofs_per_cell());
+    using Cell = typename DoFHandler<dim>::active_cell_iterator;
+    std::vector<std::pair<double, Cell>> sums;
     for (const auto &cell : dof_handler.active_cell_iterators())
       if (cell->is_locally_owned())
         {
           cell->get_dof_indices(dofs);
           double sum = 0.;
           for (const auto i : dofs)
-            sum += double(host(i)) * double(host(i));
-          const Point<dim> center = cell->center();
-          cells.push_back({{sum, center[0], center[1], center[2]}});
+            sum += double(host_r(i)) * double(host_r(i));
+          sums.emplace_back(sum, cell);
         }
-    const auto larger = [](const auto &a, const auto &b) { return a[0] > b[0]; };
-    const unsigned int n = std::min<std::size_t>(options.residual_cells, cells.size());
-    std::partial_sort(cells.begin(), cells.begin() + n, cells.end(), larger);
-    cells.resize(n);
-    std::vector<std::array<double, 4>> all;
-    for (const auto &part : Utilities::MPI::all_gather(comm, cells))
+    const auto         larger = [](const auto &a, const auto &b) { return a.first > b.first; };
+    const unsigned int n      = std::min<std::size_t>(options.residual_cells, sums.size());
+    std::partial_sort(sums.begin(), sums.begin() + n, sums.end(), larger);
+    sums.resize(n);
+
+    // sum, center, J min max, DoF: component, point, |R_i|, faces, 4 x (id, a min, a max)
+    constexpr unsigned int             n_numbers = 12 + 3 * 4;
+    using Row                                    = std::array<double, n_numbers>;
+    std::vector<Row>                   rows;
+    const QGaussSimplex<dim>           quadrature(2);
+    const QGaussSimplex<dim - 1>       face_quadrature(2);
+    FEValues<dim>                      fe_values(mapping, fe, quadrature, update_gradients);
+    FEFaceValues<dim>                  fe_face_values(mapping,
+                                     fe,
+                                     face_quadrature,
+                                     update_gradients | update_normal_vectors);
+    const FEValuesExtractors::Vector   displacement(0);
+    std::vector<Tensor<2, dim, N>>     gradients(quadrature.size());
+    std::vector<Tensor<2, dim, N>>     face_gradients(face_quadrature.size());
+    const auto                         F_of = [&](const auto &gradient)
+    {
+      Tensor<2, dim> F = H;
+      for (unsigned int i = 0; i < dim; ++i)
+        {
+          F[i][i] += 1.;
+          for (unsigned int j = 0; j < dim; ++j)
+            F[i][j] += gradient[i][j];
+        }
+      return F;
+    };
+    for (const auto &[sum, cell] : sums)
+      {
+        Row row;
+        row.fill(0.);
+        const Point<dim> center = cell->center();
+        row[0]                  = sum;
+        for (unsigned int d = 0; d < dim; ++d)
+          row[1 + d] = center[d];
+        fe_values.reinit(cell);
+        fe_values[displacement].get_function_gradients(host_u, gradients);
+        row[4] = 1e300;
+        row[5] = -1e300;
+        for (const auto &gradient : gradients)
+          {
+            const double J = determinant(F_of(gradient));
+            row[4]         = std::min(row[4], J);
+            row[5]         = std::max(row[5], J);
+          }
+        cell->get_dof_indices(dofs);
+        unsigned int largest = 0;
+        for (unsigned int i = 1; i < dofs.size(); ++i)
+          if (std::abs(host_r(dofs[i])) > std::abs(host_r(dofs[largest])))
+            largest = i;
+        const Point<dim> point =
+          mapping.transform_unit_to_real_cell(cell, fe.unit_support_point(largest));
+        row[6] = fe.system_to_component_index(largest).first;
+        for (unsigned int d = 0; d < dim; ++d)
+          row[7 + d] = point[d];
+        row[10]              = std::abs(host_r(dofs[largest]));
+        unsigned int n_faces = 0;
+        for (const unsigned int f : cell->face_indices())
+          if (cell->face(f)->at_boundary())
+            {
+              fe_face_values.reinit(cell, f);
+              fe_face_values[displacement].get_function_gradients(host_u, face_gradients);
+              double a_min = 1e300, a_max = -1e300;
+              for (unsigned int q = 0; q < face_quadrature.size(); ++q)
+                {
+                  const Tensor<1, dim> image =
+                    transpose(adjugate(F_of(face_gradients[q]))) * fe_face_values.normal_vector(q);
+                  a_min = std::min(a_min, image.norm());
+                  a_max = std::max(a_max, image.norm());
+                }
+              row[12 + 3 * n_faces] = cell->face(f)->boundary_id();
+              row[13 + 3 * n_faces] = a_min;
+              row[14 + 3 * n_faces] = a_max;
+              ++n_faces;
+            }
+        row[11] = n_faces;
+        rows.push_back(row);
+      }
+    std::vector<Row> all;
+    for (const auto &part : Utilities::MPI::all_gather(comm, rows))
       all.insert(all.end(), part.begin(), part.end());
-    std::sort(all.begin(), all.end(), larger);
+    std::sort(all.begin(), all.end(), [](const Row &a, const Row &b) { return a[0] > b[0]; });
     all.resize(std::min<std::size_t>(options.residual_cells, all.size()));
     pcout << std::setprecision(6);
-    for (const auto &c : all)
-      pcout << "    residual cell " << c[1] << ' ' << c[2] << ' ' << c[3] << "  "
-            << std::sqrt(c[0]) / norm << std::endl;
+    for (const Row &c : all)
+      {
+        pcout << "    residual cell " << c[1] << ' ' << c[2] << ' ' << c[3] << "  "
+              << std::sqrt(c[0]) / norm << "  J " << c[4] << ' ' << c[5] << "  dof " << c[6]
+              << " at " << c[7] << ' ' << c[8] << ' ' << c[9] << ' ' << c[10] / norm << "  faces";
+        for (unsigned int f = 0; f < static_cast<unsigned int>(c[11]); ++f)
+          pcout << ' ' << c[12 + 3 * f] << ": " << c[13 + 3 * f] << ' ' << c[14 + 3 * f];
+        pcout << std::endl;
+      }
   };
 
   // P (row-major) averaged over the box, F (its diagonal, --periodic:
