@@ -197,6 +197,7 @@ struct Options
   bool           coarse_from_fine     = false; // degree 1 level linearized at the fine F
   bool           coarse_state_check   = false; // J of the degree 1 state of the multigrid
   double         coarse_state_cells   = 0.;    // > 0: list the cells with |J1 - mean J| above it
+  double         fine_j_cells[2]      = {0., 0.}; // lo < hi: list the cells with fine J outside
   unsigned int   amg_eig_iterations   = 30;
   unsigned int   smoothing_degree     = 5;
   unsigned int   newton_max           = 30;
@@ -699,7 +700,8 @@ run(const Options &options, const Material &material, const std::string &materia
           // per rank: update, center, J1, mean, min and max of the fine J,
           // diameter, shortest edge, faces at the boundary, their ids
           std::ofstream cells_file;
-          if (options.coarse_state_cells > 0.)
+          const bool list_fine = options.fine_j_cells[0] < options.fine_j_cells[1];
+          if (options.coarse_state_cells > 0. || list_fine)
             {
               cells_file.open("coarse_state_cells." +
                                 std::to_string(Utilities::MPI::this_mpi_process(comm)) + ".txt",
@@ -728,7 +730,10 @@ run(const Options &options, const Material &material, const std::string &materia
                   }
                 mean /= volume;
                 if (cells_file.is_open() &&
-                    !(std::abs(J_1 - mean) <= options.coarse_state_cells))
+                    ((options.coarse_state_cells > 0. &&
+                      !(std::abs(J_1 - mean) <= options.coarse_state_cells)) ||
+                     (list_fine && !(min_p >= options.fine_j_cells[0] &&
+                                     max_p <= options.fine_j_cells[1]))))
                   {
                     cells_file << coarse_state_update << ' ' << cell->center() << ' ' << J_1 << ' '
                                << mean << ' ' << min_p << ' ' << max_p << ' ' << cell->diameter()
@@ -1919,6 +1924,16 @@ main(int argc, char *argv[])
         options.amg_eig_iterations = std::stoi(a.substr(21));
       else if (a.rfind("--amg-param=", 0) == 0)
         options.amg_parameters.push_back(a.substr(12));
+      else if (a.rfind("--fine-j-cells=", 0) == 0)
+        {
+          // lo,hi: with --coarse-state-check
+          const std::string v     = a.substr(15);
+          const auto        comma = v.find(',');
+          AssertThrow(comma != std::string::npos, ExcMessage("--fine-j-cells=lo,hi"));
+          options.coarse_state_check = true;
+          options.fine_j_cells[0]    = std::stod(v.substr(0, comma));
+          options.fine_j_cells[1]    = std::stod(v.substr(comma + 1));
+        }
       else if (a == "--coarse-state-check")
         options.coarse_state_check = true;
       else if (a.rfind("--coarse-state-check=", 0) == 0)
@@ -1995,7 +2010,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
