@@ -201,6 +201,7 @@ struct Options
   unsigned int   residual_cells       = 0;        // > 0: print the cells with the largest residual
   bool           tangent_check        = false;    // K du against differences of R along du
   bool           cycle_breaker        = false;    // half a Newton step where |R| alternates
+  bool           hybrid_damping       = false;    // undamped until |R| alternates or jumps
   unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
   unsigned int   restart_read         = 0;        // > 0: start after this step from its files
   std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
@@ -1732,6 +1733,8 @@ run(const Options &options, const Material &material, const std::string &materia
       unsigned int it            = 0;
       // |R| of the iterations of this step
       std::vector<double> residual_norms;
+      // --hybrid-damping: this step is damped from here on
+      bool hybrid_damped = false;
       for (; it <= max_newton && !failed; ++it)
         {
           if (options.residual_cells > 0)
@@ -2113,14 +2116,29 @@ run(const Options &options, const Material &material, const std::string &materia
           const bool cycle = options.cycle_breaker && it >= 3 && repeats(it) && repeats(it - 1);
           if (cycle)
             pcout << "        |R| alternates: step length 0.5" << std::endl;
+          // experiment (--hybrid-damping, with --no-damping): once |R|
+          // alternates or is 50 times its smallest value of the step, the
+          // rest of the step is damped against the largest of the last 3 |R|
+          if (options.hybrid_damping && !hybrid_damped &&
+              (cycle || residual_norms[it] >
+                          50. * *std::min_element(residual_norms.begin(), residual_norms.end())))
+            {
+              hybrid_damped = true;
+              pcout << "        hybrid: damped from here" << std::endl;
+            }
+          const double damping_reference =
+            hybrid_damped ?
+              *std::max_element(residual_norms.end() - std::min<std::size_t>(3, residual_norms.size()),
+                                residual_norms.end()) :
+              previous_norm;
           double step_length = cycle ? 0.5 : 1.;
           u.add(step_length, du);
           residual_norm       = compute_residual(load);
           const auto rejected = [&]()
           {
             return !std::isfinite(residual_norm) ||
-                   (options.damping && residual_norm > newton_target &&
-                    !(residual_norm < (1. - 0.25 * step_length) * previous_norm));
+                   ((options.damping || hybrid_damped) && residual_norm > newton_target &&
+                    !(residual_norm < (1. - 0.25 * step_length) * damping_reference));
           };
           for (unsigned int cut = 0; rejected(); ++cut)
             {
@@ -2430,6 +2448,8 @@ main(int argc, char *argv[])
         options.tangent_check = true;
       else if (a == "--cycle-breaker")
         options.cycle_breaker = true;
+      else if (a == "--hybrid-damping")
+        options.hybrid_damping = options.cycle_breaker = true;
       else if (a.rfind("--restart-write=", 0) == 0)
         options.restart_write = std::stoi(a.substr(16));
       else if (a.rfind("--restart-read=", 0) == 0)
@@ -2532,7 +2552,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
