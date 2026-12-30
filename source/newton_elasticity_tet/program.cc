@@ -208,6 +208,8 @@ struct Options
   unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
   unsigned int   restart_read         = 0;        // > 0: start after this step from its files
   double         accept_cycle         = 0.;       // > 0: a stalled |R| below this times the target converges
+  double         jump_limit           = 0.;       // > 0: no Newton update with |R| above this times the last
+  bool           predictor_check      = false;    // extrapolated guess only if its |R| is the smaller one
   unsigned int   restart_every        = 0;        // > 0: files of each N-th step, the run goes on
   std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
   unsigned int   amg_eig_iterations   = 30;
@@ -1811,6 +1813,29 @@ run(const Options &options, const Material &material, const std::string &materia
           if (!periodic)
             for (unsigned int d = 0; d < dim; ++d)
               u.add(dF[d][d] - r * path_last_increment[d][d], path_fields[d]);
+          // experiment (--predictor-check): the guess without r (u_n - u_{n-1})
+          // if its |R| is smaller (the last increment had a film face that
+          // changed its branch: repeating it leaves the range of Newton)
+          if (options.predictor_check && r != 0.)
+            {
+              const double extrapolated = compute_residual(load);
+              u.add(-r, du_step);
+              if (!periodic)
+                for (unsigned int d = 0; d < dim; ++d)
+                  u.add(r * path_last_increment[d][d], path_fields[d]);
+              const double plain = compute_residual(load);
+              if (std::isfinite(extrapolated) && !(plain < extrapolated))
+                {
+                  u.add(r, du_step);
+                  if (!periodic)
+                    for (unsigned int d = 0; d < dim; ++d)
+                      u.add(-r * path_last_increment[d][d], path_fields[d]);
+                }
+              else
+                pcout << "  guess without extrapolation: |R| = " << std::scientific
+                      << std::setprecision(3) << plain << " (extrapolated " << extrapolated << ")"
+                      << std::defaultfloat << std::endl;
+            }
           path_applied        = F;
           path_last_increment = dF;
         }
@@ -2302,9 +2327,17 @@ run(const Options &options, const Material &material, const std::string &materia
           double step_length = cycle ? 0.5 : 1.;
           u.add(step_length, du);
           residual_norm       = compute_residual(load);
+          // experiment (--jump-limit=c): an update that takes |R| above c
+          // times its last value has left the range of the linearization
+          // (a film face that changes its branch): shorter step
+          const auto jumps = [&]()
+          {
+            return options.jump_limit > 0. && residual_norm > newton_target &&
+                   residual_norm > options.jump_limit * previous_norm;
+          };
           const auto rejected = [&]()
           {
-            return !std::isfinite(residual_norm) ||
+            return !std::isfinite(residual_norm) || jumps() ||
                    ((options.damping || hybrid_damped) && residual_norm > newton_target &&
                     !(residual_norm < (1. - 0.25 * step_length) * damping_reference));
           };
@@ -2319,11 +2352,12 @@ run(const Options &options, const Material &material, const std::string &materia
                   break;
                 }
               const bool finite = std::isfinite(residual_norm);
+              const bool jump   = finite && jumps();
               step_length *= 0.5;
               u.add(-step_length, du);
               residual_norm = compute_residual(load);
               ++n_step_cuts;
-              pcout << "        " << (finite ? "|R| not reduced" : "J <= 0") << ": step length "
+              pcout << "        " << (!finite ? "J <= 0" : jump ? "|R| jumps" : "|R| not reduced") << ": step length "
                     << step_length << std::endl;
             }
         }
@@ -2629,6 +2663,10 @@ main(int argc, char *argv[])
         options.hybrid_damping = options.cycle_breaker = true;
       else if (a.rfind("--accept-cycle=", 0) == 0)
         options.accept_cycle = std::stod(a.substr(15));
+      else if (a.rfind("--jump-limit=", 0) == 0)
+        options.jump_limit = std::stod(a.substr(13));
+      else if (a == "--predictor-check")
+        options.predictor_check = true;
       else if (a.rfind("--surfactant-smoothing=", 0) == 0)
         options.surfactant_smoothing = std::stod(a.substr(23));
       else if (a == "--freeze-branches")
@@ -2737,7 +2775,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--accept-cycle=f] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--accept-cycle=f] [--jump-limit=c] [--predictor-check] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
