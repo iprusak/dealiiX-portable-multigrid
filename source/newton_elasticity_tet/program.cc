@@ -207,6 +207,7 @@ struct Options
   bool           freeze_branches      = false;    // isotherm branch of each face fixed in a Newton solve
   unsigned int   restart_write        = 0;        // > 0: write the state after this step and stop
   unsigned int   restart_read         = 0;        // > 0: start after this step from its files
+  double         accept_cycle         = 0.;       // > 0: a stalled |R| below this times the target converges
   unsigned int   restart_every        = 0;        // > 0: files of each N-th step, the run goes on
   std::vector<std::array<double, 4>> patches;     // x, y, z, radius: VTK of the cells around
   unsigned int   amg_eig_iterations   = 30;
@@ -1906,6 +1907,20 @@ run(const Options &options, const Material &material, const std::string &materia
           // damped steps that gain less than 5 % in 5 iterations: the step
           // fails at once (a nearly singular tangent, steps of 1/64 only)
           residual_norms.push_back(residual_norm);
+          // experiment (--accept-cycle=f): |R| within f of the target and no
+          // gain in 3 iterations (the jump of the film kinetics at Gamma = 1,
+          // of the size k2 dt): converged
+          if (options.accept_cycle > 0. && it >= pass_start + 5 &&
+              residual_norm <= options.accept_cycle * newton_target &&
+              *std::min_element(residual_norms.end() - 3, residual_norms.end()) >
+                0.7 * *std::min_element(residual_norms.end() - 6, residual_norms.end() - 3))
+            {
+              pcout << std::endl
+                    << "        |R| stalls within " << options.accept_cycle
+                    << " of the target: accepted" << std::endl;
+              converged = true;
+              break;
+            }
           if (options.damping && can_halve && it >= pass_start + 5 &&
               residual_norm > 0.95 * residual_norms[it - 5])
             {
@@ -2612,6 +2627,8 @@ main(int argc, char *argv[])
         options.cycle_breaker = true;
       else if (a == "--hybrid-damping")
         options.hybrid_damping = options.cycle_breaker = true;
+      else if (a.rfind("--accept-cycle=", 0) == 0)
+        options.accept_cycle = std::stod(a.substr(15));
       else if (a.rfind("--surfactant-smoothing=", 0) == 0)
         options.surfactant_smoothing = std::stod(a.substr(23));
       else if (a == "--freeze-branches")
@@ -2720,7 +2737,7 @@ main(int argc, char *argv[])
                 << " [--coarse=cg|amg-cg|amg] [--amg-every=K] [--amg-adaptive=f] [--pmg-coarsest=p] [--amg-timers]"
                 << " [--device-memory] [--amg-assembly=cells|host|check]"
                 << " [--amg-deterministic] [--amg-eig-iterations=N] [--amg-param=name=value]"
-                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
+                << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--accept-cycle=f] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
                 << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
