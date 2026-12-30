@@ -404,7 +404,7 @@ run(const Options &options, const Material &material, const std::string &materia
   // beam: 5 tetrahedra per cell of the grid; boundary ids 0/1 at x_min/x_max,
   // 2/3 y, 4/5 z (mesh file: 6 elsewhere)
   // --periodic: one more, since 0 is the id of the outer faces of ghost cells
-  constexpr types::boundary_id first_id = periodic ? 1 : 0;
+  static constexpr types::boundary_id first_id = periodic ? 1 : 0;
   BoundingBox<dim>             box({Point<dim>(), Point<dim>(4., 1., 1.)});
   Triangulation<dim>           serial;
   if (options.mesh_file.empty())
