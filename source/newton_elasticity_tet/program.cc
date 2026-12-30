@@ -119,6 +119,8 @@
 
 #include "../newton_elasticity/mixed_precision.h"
 #include "../newton_elasticity/pinned_vertex.h"
+#include <deal.II/numerics/data_out_faces.h>
+
 #include "../newton_elasticity/solution_writer.h"
 #include "../newton_elasticity/tangent_pmg_tet.h"
 #include "operators/portable_surface_tension_operator.h"
@@ -189,6 +191,7 @@ struct Options
   unsigned int   cg_max               = 100000;
   bool           macroscopic          = false;
   unsigned int   output               = 0; // every N-th step, 0: none
+  bool           output_only          = false; // with restart_read: output of that state, no solve
   double         amg_adaptive         = 0.;
   unsigned int   pmg_coarsest         = 1;
   bool           amg_timers           = false;
@@ -1644,6 +1647,117 @@ run(const Options &options, const Material &material, const std::string &materia
             << std::setprecision(12) << u.l2_norm() << std::setprecision(6) << std::endl;
     }
 
+  // experiment (--output-only, with --restart-read=N): no solve; u of the
+  // restart state and, with the surfactant film, Gamma and gamma at the nodes
+  // of the film faces (mean over the adjacent faces, zero elsewhere), on the
+  // cells in film_<N>.pvtu and on the film faces alone in surface_<N>.pvtu
+  if (options.output_only)
+    {
+      AssertThrow(options.restart_read > 0, ExcMessage("--output-only needs --restart-read=N"));
+      using HostVector = LinearAlgebra::distributed::Vector<Number, MemorySpace::Host>;
+      const FE_SimplexP<dim> film_fe(degree);
+      DoFHandler<dim>        film_dof_handler(tria);
+      film_dof_handler.distribute_dofs(film_fe);
+      HostVector concentration(film_dof_handler.locally_owned_dofs(),
+                               DoFTools::extract_locally_relevant_dofs(film_dof_handler),
+                               comm);
+      HostVector tension(concentration), count(concentration);
+      if (surface && wiechert)
+        {
+          const auto states = Kokkos::create_mirror_view(surfactant_states);
+          Kokkos::deep_copy(states, surfactant_states);
+          std::vector<types::global_dof_index> face_dofs(film_fe.n_dofs_per_face());
+          unsigned int                         n = 0;
+          // the faces in the order of the surface tension operator
+          for (const auto &cell : film_dof_handler.active_cell_iterators())
+            if (cell->is_locally_owned())
+              for (const unsigned int f : cell->face_indices())
+                if (cell->face(f)->at_boundary() &&
+                    cell->face(f)->boundary_id() == first_id + options.surface_tension_id)
+                  {
+                    const Number Gamma = states(n++).concentration;
+                    cell->face(f)->get_dof_indices(face_dofs);
+                    for (const auto i : face_dofs)
+                      {
+                        concentration(i) += Gamma;
+                        tension(i) += surfactant.surface_tension(Gamma);
+                        count(i) += Number(1.);
+                      }
+                  }
+          AssertDimension(n, surface->n_faces());
+        }
+      for (HostVector *v : {&concentration, &tension, &count})
+        v->compress(VectorOperation::add);
+      for (unsigned int i = 0; i < count.locally_owned_size(); ++i)
+        for (HostVector *v : {&concentration, &tension})
+          if (count.local_element(i) > Number(0.))
+            v->local_element(i) /= count.local_element(i);
+      concentration.update_ghost_values();
+      tension.update_ghost_values();
+
+      const auto            u_host = u_on_host(restart_load_applied);
+      DataOut<dim>          data_out;
+      DataOutBase::VtkFlags flags;
+      flags.write_higher_order_cells = true;
+      data_out.set_flags(flags);
+      data_out.add_data_vector(dof_handler,
+                               u_host,
+                               std::vector<std::string>(dim, "u"),
+                               std::vector<DataComponentInterpretation::DataComponentInterpretation>(
+                                 dim, DataComponentInterpretation::component_is_part_of_vector));
+      data_out.add_data_vector(film_dof_handler, concentration, "Gamma");
+      data_out.add_data_vector(film_dof_handler, tension, "gamma");
+      data_out.build_patches(mapping, degree, DataOut<dim>::curved_inner_cells);
+      data_out.write_vtu_with_pvtu_record("./", "film", options.restart_read, comm, 2);
+      if (surface)
+        {
+          // the faces of the surface tension operator only
+          struct FilmFaces : DataOutFaces<dim>
+          {
+            types::boundary_id id;
+            using Face = typename DataOutFaces<dim>::FaceDescriptor;
+            Face
+            skip(Face face)
+            {
+              while (face.first.state() == IteratorState::valid &&
+                     face.first->face(face.second)->boundary_id() != id)
+                face = DataOutFaces<dim>::next_face(face);
+              return face;
+            }
+            Face
+            first_face() override
+            {
+              return skip(DataOutFaces<dim>::first_face());
+            }
+            Face
+            next_face(const Face &face) override
+            {
+              return skip(DataOutFaces<dim>::next_face(face));
+            }
+          } faces;
+          faces.id = first_id + options.surface_tension_id;
+          faces.set_flags(flags);
+          faces.add_data_vector(dof_handler,
+                                u_host,
+                                std::vector<std::string>(dim, "u"),
+                                std::vector<DataComponentInterpretation::DataComponentInterpretation>(
+                                  dim, DataComponentInterpretation::component_is_part_of_vector));
+          faces.add_data_vector(film_dof_handler, concentration, "Gamma");
+          faces.add_data_vector(film_dof_handler, tension, "gamma");
+          faces.build_patches(mapping, degree);
+          faces.write_vtu_with_pvtu_record("./", "surface", options.restart_read, comm, 2);
+        }
+      const double n_film_nodes = count.l1_norm() > 0. ? [&]() {
+        double n = 0.;
+        for (unsigned int i = 0; i < count.locally_owned_size(); ++i)
+          n += count.local_element(i) > Number(0.);
+        return Utilities::MPI::sum(n, comm);
+      }() : 0.;
+      pcout << "output only: film_" << options.restart_read << ".pvtu, |u| " << std::setprecision(12)
+            << u.l2_norm() << std::setprecision(6) << ", film nodes " << n_film_nodes << std::endl;
+      return 0;
+    }
+
   // diagnostic (--patch=x,y,z,r): the cells with centers within r in
   // patch<k>.<n>.<rank>.vtk with u, R and the free DoFs at the nodes, J per cell
   unsigned int n_patch_outputs = 0;
@@ -2673,6 +2787,8 @@ main(int argc, char *argv[])
         options.freeze_branches = true;
       else if (a.rfind("--restart-write=", 0) == 0)
         options.restart_write = std::stoi(a.substr(16));
+      else if (a == "--output-only")
+        options.output_only = true;
       else if (a.rfind("--restart-read=", 0) == 0)
         options.restart_read = std::stoi(a.substr(15));
       else if (a.rfind("--restart-every=", 0) == 0)
@@ -2778,7 +2894,7 @@ main(int argc, char *argv[])
                 << " [--coarse-state-check[=d]] [--fine-j-cells=lo,hi] [--residual-cells=N] [--tangent-check] [--cycle-breaker] [--hybrid-damping] [--accept-cycle=f] [--jump-limit=c] [--predictor-check] [--restart-write=N] [--restart-read=N] [--patch=x,y,z,r] [--smoother-eigenvalues] [--smoother-eig-iterations=N] [--smoothing-range=r]"
                 << " [--coarse-tol=tol] [--smoothing-degree=k] [--youngs=E] [--newton-rel=tol]"
                 << " [--newton-abs=tol] [--cg-abs=tol] [--first-step=f] [--extrapolate]"
-                << " [--macroscopic] [--output=N] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
+                << " [--macroscopic] [--output=N] [--output-only] [--mesh-scale=s] [--newton-max=N] [--no-damping]"
                 << " [--time-step-halvings=N] [--cg-max=N]"
                 << " [--surface-tension=none|constant|wiechert] [--surface-tension-value=gamma]"
                 << " [--surface-tension-id=id] [--surface-tension-tangent=consistent|dead]"
